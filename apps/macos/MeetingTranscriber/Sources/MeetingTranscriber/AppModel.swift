@@ -14,8 +14,34 @@ struct EditorSnapshot {
 @MainActor
 final class RecordingMeter: ObservableObject {
     @Published var elapsed: TimeInterval = 0
-    @Published var micLevel: Float = 0
-    @Published var systemLevel: Float = 0
+    /// One peak per tick (20 a second), oldest first.
+    @Published private(set) var micPeaks: [Float] = []
+    @Published private(set) var systemPeaks: [Float] = []
+    private var micPeak: Float = 0
+    private var systemPeak: Float = 0
+    private static let limit = 1200
+
+    func heardMic(_ samples: [Float]) { for s in samples { micPeak = max(micPeak, abs(s)) } }
+    func heardSystem(_ samples: [Float]) { for s in samples { systemPeak = max(systemPeak, abs(s)) } }
+
+    func tick() {
+        micPeaks.append(micPeak)
+        systemPeaks.append(systemPeak)
+        if micPeaks.count > Self.limit {
+            micPeaks.removeFirst()
+            systemPeaks.removeFirst()
+        }
+        micPeak = 0
+        systemPeak = 0
+    }
+
+    func reset() {
+        elapsed = 0
+        micPeaks = []
+        systemPeaks = []
+        micPeak = 0
+        systemPeak = 0
+    }
 }
 
 /// Runs live recognition on its own queue so the window stays responsive.
@@ -114,6 +140,7 @@ final class AppModel: ObservableObject {
     private var lastSystemChunk: TimeInterval = 0
     private var lastTapRestart: TimeInterval = 0
     private var watchdog: Timer?
+    private var waveTimer: Timer?
     private var micOffStarted: Float?
     private var micOffGaps: [(Float, Float)] = []
     private var modelTask: Task<Void, Error>?
@@ -238,6 +265,7 @@ final class AppModel: ObservableObject {
             startUptime = ProcessInfo.processInfo.systemUptime
             lastSystemChunk = startUptime
             lastTapRestart = startUptime
+            meter.reset()
             isRecording = true
             hookCapture()
             if micEnabled {
@@ -313,6 +341,8 @@ final class AppModel: ObservableObject {
     private func stopCapture() {
         watchdog?.invalidate()
         watchdog = nil
+        waveTimer?.invalidate()
+        waveTimer = nil
         mic.stop()
         system.stop()
         live?.stop()
@@ -355,7 +385,6 @@ final class AppModel: ObservableObject {
             }
             mic.stop()
             micOffStarted = now
-            meter.micLevel = 0
         }
         rememberMic(on)
     }
@@ -401,7 +430,7 @@ final class AppModel: ObservableObject {
         append(samples, to: .mic)
         let rms = AudioMath.rms(samples)
         if rms > 0.01 { micSpeech += samples.count }
-        meter.micLevel = max(rms, meter.micLevel * 0.8)
+        meter.heardMic(samples)
         live?.push("mic", samples)
     }
 
@@ -412,12 +441,14 @@ final class AppModel: ObservableObject {
         append(samples, to: .system)
         let rms = AudioMath.rms(samples)
         if rms > 0.0005 { systemHeard = true }
-        meter.systemLevel = max(rms, meter.systemLevel * 0.8)
+        meter.heardSystem(samples)
         live?.push("system", samples)
     }
 
     private func startWatchdog() {
-        meter.elapsed = 0
+        waveTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.meter.tick() }
+        }
         watchdog = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.checkCapture() }
         }
@@ -429,7 +460,6 @@ final class AppModel: ObservableObject {
         meter.elapsed = now - startUptime
         guard mode == .online else { return }
         if now - lastSystemChunk > 3 {
-            meter.systemLevel = 0
             captureWarning = "System audio stopped arriving \(Int(now - lastSystemChunk)) seconds ago. Reconnecting…"
             if now - lastTapRestart > 5 {
                 lastTapRestart = now

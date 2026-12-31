@@ -308,8 +308,6 @@ struct RecordingView: View {
             HStack(spacing: 20) {
                 Label(clock(Float(meter.elapsed)), systemImage: "record.circle.fill")
                     .font(.title2.monospacedDigit()).foregroundStyle(.red)
-                Level(name: "Mic", symbol: model.micEnabled ? "mic.fill" : "mic.slash.fill", value: model.micEnabled ? meter.micLevel : 0)
-                if model.mode == .online { Level(name: "System", symbol: "speaker.wave.2.fill", value: meter.systemLevel) }
                 Spacer()
                 if model.mode == .online {
                     Button(model.micEnabled ? "Turn Mic Off" : "Turn Mic On") { model.setMicEnabled(!model.micEnabled) }
@@ -320,6 +318,11 @@ struct RecordingView: View {
                     .disabled(model.processing != nil)
             }
             .padding(16)
+            VStack(spacing: 8) {
+                LiveWaveform(name: model.micEnabled ? "Mic" : "Mic off", symbol: model.micEnabled ? "mic.fill" : "mic.slash.fill", peaks: meter.micPeaks, tint: .red)
+                if model.mode == .online { LiveWaveform(name: "System", symbol: "speaker.wave.2.fill", peaks: meter.systemPeaks, tint: .blue) }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 12)
             if model.suggestedMode == .inPerson {
                 Text("Everyone in the same room? Use In-person next time so each voice gets its own label.")
                     .font(.callout).foregroundStyle(.secondary).padding(.bottom, 8)
@@ -327,22 +330,6 @@ struct RecordingView: View {
             Divider()
             LiveTranscript(lines: model.liveLines)
         }
-    }
-}
-
-struct Level: View {
-    var name: String
-    var symbol: String
-    var value: Float
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 18)
-            // -60…0 dB
-            ProgressView(value: Double(max(0, min(1, 1 + 20 * log10(max(value, 1e-6)) / 60)))).frame(width: 90)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(name) level")
     }
 }
 
@@ -465,8 +452,7 @@ struct EditorView: View {
             Button { playback.toggle() } label: { Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").frame(width: 18) }
                 .help(playback.isPlaying ? "Pause" : "Play").accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
             Text(clock(playback.currentTime)).monospacedDigit().foregroundStyle(.secondary)
-            Slider(value: Binding(get: { Double(playback.currentTime) }, set: { playback.seek(Float($0)) }), in: 0...Double(max(playback.duration, 0.1)))
-                .accessibilityLabel("Position")
+            SeekWaveform(playback: playback)
             Text(clock(playback.duration)).monospacedDigit().foregroundStyle(.secondary)
         }
         .buttonStyle(.borderless)

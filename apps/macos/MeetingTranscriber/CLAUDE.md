@@ -74,7 +74,7 @@ These are intentional. Do not undo them.
 
 Implemented in `AppModel` + `ContentView`:
 
-- Playback bar, seek, play/pause, replay last 5 seconds, next/previous segment.
+- Playback bar with a waveform to click or drag (`WaveformView.swift`, which also draws the live mic/system waveforms while recording), play/pause, replay last 5 seconds, next/previous segment.
 - Follow-along highlight of the segment under the playhead.
 - Inline text edit, speaker dropdown, global rename, language label, re-transcribe one segment.
 - Split at the cursor, merge with next, nudge timestamps (line “…” menu).

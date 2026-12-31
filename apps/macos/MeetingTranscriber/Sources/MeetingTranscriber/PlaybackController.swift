@@ -6,6 +6,9 @@ final class PlaybackController: ObservableObject {
     @Published var isPlaying = false
     @Published var currentTime: Float = 0
     @Published var duration: Float = 0
+    /// Loudness outline of the loaded file; empty until it has been read.
+    @Published var peaks: [Float] = []
+    private var peakTask: Task<Void, Never>?
     @Published var followSegmentID: UUID?
 
     private var player: AVAudioPlayer?
@@ -18,6 +21,17 @@ final class PlaybackController: ObservableObject {
     func load(_ urls: [URL]) {
         stop()
         player = urls.lazy.compactMap { try? AVAudioPlayer(contentsOf: $0) }.first { $0.duration > 0 }
+        peaks = []
+        peakTask?.cancel()
+        if let url = player?.url {
+            peakTask = Task { [weak self] in
+                let found = await Task.detached(priority: .utility) {
+                    (try? AudioImport.loadMono16k(url)).map { Waveform.peaks($0, count: 2000) } ?? []
+                }.value
+                // Another meeting may have been opened meanwhile.
+                if !Task.isCancelled { self?.peaks = found }
+            }
+        }
         player?.prepareToPlay()
         duration = Float(player?.duration ?? 0)
         currentTime = 0
