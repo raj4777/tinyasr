@@ -4,7 +4,10 @@ public enum AppPaths {
     public static let appName = "MeetingTranscriber"
 
     public static var documentsRoot: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        if let custom = UserDefaults.standard.string(forKey: "storageFolder"), !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(appName, isDirectory: true)
     }
 

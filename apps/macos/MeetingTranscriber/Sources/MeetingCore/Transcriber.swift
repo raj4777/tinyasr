@@ -12,6 +12,8 @@ public struct TrackAudio: Sendable {
 public struct TranscribeOptions: Sendable {
     public var languages: [String]
     public var autoDetect: Bool
+    public var micLanguages: StreamLanguages
+    public var systemLanguages: StreamLanguages
     public var mode: RecordingMode
     public var expectedSpeakers: Int?
     public var cleanupPass: Bool
@@ -21,13 +23,21 @@ public struct TranscribeOptions: Sendable {
         autoDetect: Bool = true,
         mode: RecordingMode = .online,
         expectedSpeakers: Int? = nil,
-        cleanupPass: Bool = true
+        cleanupPass: Bool = true,
+        micLanguages: StreamLanguages? = nil,
+        systemLanguages: StreamLanguages? = nil
     ) {
         self.languages = languages.isEmpty ? ModelCatalog.defaultExpected : languages
         self.autoDetect = autoDetect
+        self.micLanguages = micLanguages ?? StreamLanguages(autoDetect: autoDetect, languages: self.languages)
+        self.systemLanguages = systemLanguages ?? StreamLanguages(autoDetect: autoDetect, languages: self.languages)
         self.mode = mode
         self.expectedSpeakers = expectedSpeakers
         self.cleanupPass = cleanupPass
+    }
+
+    public var allLanguages: [String] {
+        Array(Set(micLanguages.languages + systemLanguages.languages + languages)).sorted()
     }
 }
 
@@ -57,17 +67,22 @@ public final class MeetingTranscriber: @unchecked Sendable {
         options: TranscribeOptions,
         progress: @escaping @Sendable (String, Double) -> Void
     ) throws -> [TranscriptLine] {
-        try prepare(languages: options.languages)
+        try prepare(languages: options.allLanguages)
         var lines: [TranscriptLine] = []
-        progress("Transcribing microphone", 0.05)
-        let micLines = try transcribeTrack(
-            pcm: mic,
-            source: "mic",
-            defaultSpeaker: options.mode == .online ? "Me" : "Speaker",
-            options: options,
-            progress: { p in progress("Transcribing microphone", 0.05 + 0.4 * Double(p)) }
-        )
-        lines.append(contentsOf: micLines)
+        if AudioMath.rms(mic) > 0.001 {
+            progress("Transcribing microphone", 0.05)
+            var micLines = try transcribeTrack(
+                pcm: mic,
+                source: "mic",
+                defaultSpeaker: options.mode == .online ? "Me" : "Speaker",
+                stream: options.micLanguages,
+                progress: { p in progress("Transcribing microphone", 0.05 + 0.4 * Double(p)) }
+            )
+            if options.mode == .online, let system {
+                micLines = EchoGate.suppressBleed(lines: micLines, mic: mic, system: system)
+            }
+            lines.append(contentsOf: micLines)
+        }
 
         if options.mode == .online, let system, AudioMath.rms(system) > 0.002 {
             progress("Transcribing system audio", 0.5)
@@ -75,7 +90,7 @@ public final class MeetingTranscriber: @unchecked Sendable {
                 pcm: system,
                 source: "system",
                 defaultSpeaker: "Others",
-                options: options,
+                stream: options.systemLanguages,
                 progress: { p in progress("Transcribing system audio", 0.5 + 0.3 * Double(p)) }
             )
             lines.append(contentsOf: sysLines)
@@ -92,10 +107,10 @@ public final class MeetingTranscriber: @unchecked Sendable {
         pcm: [Float],
         source: String,
         defaultSpeaker: String,
-        options: TranscribeOptions,
+        stream: StreamLanguages,
         progress: @escaping (Float) -> Void
     ) throws -> [TranscriptLine] {
-        let chunks = languageChunks(pcm: pcm, options: options)
+        let chunks = languageChunks(pcm: pcm, stream: stream)
         var lines: [TranscriptLine] = []
         for (i, chunk) in chunks.enumerated() {
             let words = try engine.transcribeFile(pcm: Array(pcm[chunk.start..<chunk.end]), language: chunk.language) { p in
@@ -116,13 +131,21 @@ public final class MeetingTranscriber: @unchecked Sendable {
         var confidence: Float
     }
 
-    private func languageChunks(pcm: [Float], options: TranscribeOptions) -> [LangChunk] {
-        if !options.autoDetect, let only = options.languages.first, options.languages.count == 1 {
+    public func retranscribeSegment(pcm: [Float], start: Float, end: Float, language: String) throws -> String {
+        let s = max(0, Int(start * 16000))
+        let e = min(pcm.count, Int(end * 16000))
+        guard e > s else { return "" }
+        let words = try engine.transcribeFile(pcm: Array(pcm[s..<e]), language: language)
+        return JSONBits.join(words)
+    }
+
+    private func languageChunks(pcm: [Float], stream: StreamLanguages) -> [LangChunk] {
+        if !stream.autoDetect, let only = stream.languages.first, stream.languages.count == 1 {
             return [LangChunk(start: 0, end: pcm.count, language: only, confidence: 1)]
         }
         let ranges = AudioMath.speechRanges(pcm)
         if ranges.isEmpty {
-            let lang = options.languages.first ?? "en"
+            let lang = stream.languages.first ?? "en"
             return [LangChunk(start: 0, end: pcm.count, language: lang, confidence: 0)]
         }
         var labeled: [LangChunk] = []
@@ -132,8 +155,8 @@ public final class MeetingTranscriber: @unchecked Sendable {
             while t < e {
                 let u = min(e, t + maxWin)
                 let slice = Array(pcm[t..<u])
-                let detected = engine.detectLanguage(audio: slice, candidates: options.languages)
-                let lang = detected?.0 ?? options.languages.first ?? "en"
+                let detected = engine.detectLanguage(audio: slice, candidates: stream.languages)
+                let lang = detected?.0 ?? stream.languages.first ?? "en"
                 let conf = detected?.1 ?? 0
                 labeled.append(LangChunk(start: t, end: u, language: lang, confidence: conf))
                 t = u

@@ -5,10 +5,23 @@ public enum MeetingStore {
         let root = AppPaths.documentsRoot
         guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return [] }
         return items.compactMap { url -> MeetingRecord? in
-            let json = url.appendingPathComponent("meeting.json")
-            guard let data = try? Data(contentsOf: json) else { return nil }
-            return try? decoder.decode(MeetingRecord.self, from: data)
+            load(fromFolder: url)
         }.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    public static func load(fromFolder url: URL) -> MeetingRecord? {
+        let json = url.appendingPathComponent("meeting.json")
+        guard let data = try? Data(contentsOf: json) else { return nil }
+        return try? decoder.decode(MeetingRecord.self, from: data)
+    }
+
+    public static func load(fromJSON url: URL) throws -> MeetingRecord {
+        let data = try Data(contentsOf: url)
+        var meeting = try decoder.decode(MeetingRecord.self, from: data)
+        if meeting.folder.isEmpty {
+            meeting.folder = url.deletingLastPathComponent().path
+        }
+        return meeting
     }
 
     public static func save(_ meeting: MeetingRecord) throws {
@@ -19,6 +32,27 @@ public enum MeetingStore {
         try TranscriptExport.txt(meeting).write(to: dir.appendingPathComponent("transcript.txt"), atomically: true, encoding: .utf8)
         try TranscriptExport.markdown(meeting).write(to: dir.appendingPathComponent("transcript.md"), atomically: true, encoding: .utf8)
         try TranscriptExport.srt(meeting).write(to: dir.appendingPathComponent("transcript.srt"), atomically: true, encoding: .utf8)
+        try TranscriptExport.rtf(meeting).write(to: dir.appendingPathComponent("transcript.rtf"), atomically: true, encoding: .utf8)
+        try? DocxExport.write(meeting, to: dir.appendingPathComponent("transcript.docx"))
+    }
+
+    public static func interruptedFolders() -> [URL] {
+        let root = AppPaths.documentsRoot
+        guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return [] }
+        return items.filter { url in
+            FileManager.default.fileExists(atPath: url.appendingPathComponent("recording.inprogress").path)
+        }
+    }
+
+    public static func purgeOldAudio(olderThanDays days: Int) {
+        guard days > 0 else { return }
+        let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
+        for meeting in list() where meeting.createdAt < cutoff {
+            let dir = URL(fileURLWithPath: meeting.folder)
+            for name in meeting.audioFiles + ["mic.wav", "system.wav", "mixed.wav", "mic.m4a", "system.m4a", "mixed.m4a", "mic.partial.wav", "system.partial.wav"] {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            }
+        }
     }
 
     public static func makeFolder(date: Date = Date()) throws -> URL {
@@ -30,14 +64,14 @@ public enum MeetingStore {
         return dir
     }
 
-    private static let encoder: JSONEncoder = {
+    public static let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
         e.dateEncodingStrategy = .iso8601
         return e
     }()
 
-    private static let decoder: JSONDecoder = {
+    public static let decoder: JSONDecoder = {
         let d = JSONDecoder()
         d.dateDecodingStrategy = .iso8601
         return d

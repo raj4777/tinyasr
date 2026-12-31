@@ -91,9 +91,18 @@ void ort_engine_free(OrtEngine *engine) {
     if (!engine) return;
     const OrtApi *api = engine->api;
     OrtAllocator *alloc = NULL;
-    if (api) api->GetAllocatorWithDefaultOptions(&alloc);
-    if (engine->input_name && alloc) api->AllocatorFree(alloc, engine->input_name);
-    if (engine->output_name && alloc) api->AllocatorFree(alloc, engine->output_name);
+    if (api) {
+        OrtStatus *st = api->GetAllocatorWithDefaultOptions(&alloc);
+        if (st) api->ReleaseStatus(st);
+    }
+    if (engine->input_name && alloc) {
+        OrtStatus *st = api->AllocatorFree(alloc, engine->input_name);
+        if (st) api->ReleaseStatus(st);
+    }
+    if (engine->output_name && alloc) {
+        OrtStatus *st = api->AllocatorFree(alloc, engine->output_name);
+        if (st) api->ReleaseStatus(st);
+    }
     if (engine->session) api->ReleaseSession(engine->session);
     if (engine->opts) api->ReleaseSessionOptions(engine->opts);
     if (engine->mem) api->ReleaseMemoryInfo(engine->mem);

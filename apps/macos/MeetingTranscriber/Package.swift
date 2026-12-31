@@ -19,7 +19,7 @@ let brewOrt: String = {
 
 let package = Package(
     name: "MeetingTranscriber",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("14.2")],
     products: [
         .executable(name: "MeetingTranscriber", targets: ["MeetingTranscriber"]),
         .executable(name: "mt-transcribe", targets: ["mt-transcribe"]),
@@ -58,8 +58,8 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
-                .linkedFramework("ScreenCaptureKit"),
-                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
                 .linkedFramework("Accelerate"),
                 .linkedLibrary("tinyasr"),
                 .unsafeFlags(["-L\(repoRoot)/target/release"]),
