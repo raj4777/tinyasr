@@ -323,18 +323,23 @@ struct RecordingView: View {
                 if model.mode == .online { LiveWaveform(name: "System", symbol: "speaker.wave.2.fill", peaks: meter.systemPeaks, tint: .blue) }
             }
             .padding(.horizontal, 16).padding(.bottom, 12)
+            if model.mode == .online && !model.micEnabled {
+                Label("Recording sound from \(model.tapBundleIDs.isEmpty ? "your Mac" : "the selected apps"). Your voice is not recorded while the mic is off.", systemImage: "speaker.wave.2.fill")
+                    .font(.callout).foregroundStyle(.secondary).padding(.bottom, 8)
+            }
             if model.suggestedMode == .inPerson {
                 Text("Everyone in the same room? Use In-person next time so each voice gets its own label.")
                     .font(.callout).foregroundStyle(.secondary).padding(.bottom, 8)
             }
             Divider()
-            LiveTranscript(lines: model.liveLines)
+            LiveTranscript(lines: model.liveLines, systemOnly: model.mode == .online && !model.micEnabled)
         }
     }
 }
 
 struct LiveTranscript: View {
     var lines: [TranscriptLine]
+    var systemOnly: Bool
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -353,7 +358,7 @@ struct LiveTranscript: View {
                 .frame(maxWidth: .infinity)
             }
             .overlay {
-                if lines.isEmpty { ContentUnavailableView("Listening…", systemImage: "waveform", description: Text("A more accurate transcript is made after you stop.")) }
+                if lines.isEmpty { ContentUnavailableView(systemOnly ? "Listening to System Audio…" : "Listening…", systemImage: "waveform", description: Text("Text appears once speech is recognized. A more accurate transcript is made after you stop.")) }
             }
             .onChange(of: lines.last) { if !lines.isEmpty { proxy.scrollTo(lines.count - 1, anchor: .bottom) } }
         }

@@ -46,7 +46,7 @@ These are intentional. Do not undo them.
 
 ### Transcription
 
-- Live: one `LiveTrackTranscriber` per active stream, run on `LiveRecognizer`’s own queue. About every 2 seconds tinylid checks the language; two checks in a row at ≥ 0.55 switch the session. Recent audio is replayed and the replaced words are dropped.
+- Live: one `LiveTrackTranscriber` per active stream, run on `LiveRecognizer`’s own queue. About every 2 seconds tinylid checks the language; evidence for another language adds up across checks and switches the session (absolute scores are low over music, so there is no fixed threshold). Recent audio is replayed and the replaced words are dropped.
 - After Stop: cleanup pass with `tinyasr_file_*` (full-context, beam 4).
 - Language ID scores 8 s windows against all candidates (`TinyASREngine.languageScores`), skips windows without speech, then picks the most likely sequence with a switching cost (`MeetingTranscriber.smoothLanguages`). Pauses over 4 s split the audio. `languageConfidence` is the chosen language’s share among the candidates. Do not score candidates one at a time with `tinylid_detect`: it folds close languages (Hindi/Marathi) together. Default languages: English, Hindi, Russian.
 - Online mode stores separate language choices for mic and system audio (`micLanguages`, `systemLanguages`).

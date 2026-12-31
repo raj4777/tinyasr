@@ -360,13 +360,14 @@ public final class LiveTrackTranscriber: @unchecked Sendable {
     private var partial: [ASRWord] = []
     private var confidence: Float = 1
     private var samplesSinceLID = 0
-    private var pendingSwitch: String?
+    private var evidence: [Float]
     private static let window = 16_000 * 6
 
     public init(engine: TinyASREngine, language: String, candidates: [String], autoDetect: Bool, speaker: String, source: String) throws {
         self.engine = engine
         self.language = language
         self.candidates = candidates
+        self.evidence = [Float](repeating: 0, count: candidates.count)
         self.autoDetect = autoDetect && candidates.count > 1
         self.speaker = speaker
         self.source = source
@@ -401,18 +402,17 @@ public final class LiveTrackTranscriber: @unchecked Sendable {
     private func maybeSwitchLanguage() throws {
         let slice = Array(recent.suffix(Self.window))
         guard slice.count > 16_000 * 2, let scores = engine.languageScores(audio: slice, candidates: candidates),
-              let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else { return }
+              let current = candidates.firstIndex(of: language) else { return }
+        // Add up evidence for each other language over the current one. Scores over music are low
+        // in absolute terms, so a fixed threshold would leave the wrong language on screen.
+        // One window counts for at most 1.5, so a single odd one cannot switch the language.
+        for k in scores.indices {
+            evidence[k] = max(0, evidence[k] * 0.85 + min(1.5, log((scores[k] + 0.02) / (scores[current] + 0.02))))
+        }
+        confidence = scores[current] / max(scores.reduce(0, +), 1e-6)
+        guard let best = evidence.indices.max(by: { evidence[$0] < evidence[$1] }), evidence[best] > 2.25 else { return }
         let found = candidates[best]
-        guard found != language, scores[best] >= 0.55 else {
-            pendingSwitch = nil
-            return
-        }
-        // Two checks in a row must agree before the live text changes language.
-        guard pendingSwitch == found else {
-            pendingSwitch = found
-            return
-        }
-        pendingSwitch = nil
+        evidence = [Float](repeating: 0, count: candidates.count)
         let next = try engine.makeSession(language: found)
         if let session { apply(session.finish()) }
         // The new session hears the recent audio again, so drop the old words for that stretch.
@@ -421,7 +421,7 @@ public final class LiveTrackTranscriber: @unchecked Sendable {
         committed = []
         partial = []
         language = found
-        confidence = scores[best]
+        confidence = scores[best] / max(scores.reduce(0, +), 1e-6)
         sessionStart = replayStart
         session = next
         apply(next.push(slice))
