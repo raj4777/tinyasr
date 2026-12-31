@@ -1,472 +1,754 @@
 import AppKit
 import MeetingCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @State private var trashing: MeetingRecord?
 
     var body: some View {
         NavigationSplitView {
-            List(selection: Binding(
-                get: { model.selectedMeeting?.id },
-                set: { id in model.selectMeeting(model.meetings.first { $0.id == id }) }
-            )) {
-                Section("Meetings") {
-                    ForEach(model.meetings) { meeting in
-                        VStack(alignment: .leading) {
-                            Text(meeting.title)
-                            Text(meeting.mode.title).font(.caption).foregroundStyle(.secondary)
-                        }
-                        .tag(meeting.id)
-                    }
-                }
-            }
-            .navigationSplitViewColumnWidth(min: 220, ideal: 260)
+            sidebar
         } detail: {
-            HSplitView {
-                VStack(alignment: .leading, spacing: 12) {
-                    header
-                    if let meeting = model.selectedMeeting, !model.isRecording {
-                        editor(meeting)
-                    } else {
-                        livePane
-                    }
-                }
-                .padding(16)
-                if let meeting = model.selectedMeeting, !model.isRecording {
-                    highlightsSidebar(meeting)
-                        .frame(minWidth: 220, idealWidth: 260)
-                }
+            VStack(spacing: 0) {
+                BannerStack()
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .navigationTitle(model.isRecording ? "Recording" : (model.selectedMeeting?.title ?? "New Recording"))
+        .toolbar { toolbar }
         .sheet(isPresented: $model.showFind) { FindReplaceSheet() }
-        .sheet(isPresented: $model.showSettings) { SettingsSheet() }
-        .sheet(isPresented: $model.showRetranscribe) { RetranscribeSheet() }
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            guard let provider = providers.first else { return false }
-            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, _ in
-                let url: URL?
-                if let data = item as? Data { url = URL(dataRepresentation: data, relativeTo: nil) }
-                else { url = item as? URL }
-                if let url { Task { await model.importFile(url) } }
-            }
+        .sheet(isPresented: $model.showRetranscribe) {
+            if let meeting = model.selectedMeeting { RetranscribeSheet(meeting: meeting) }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first(where: \.isFileURL), !model.busy, model.modelsReady else { return false }
+            Task { await model.importFile(url) }
             return true
         }
-        .background(KeyCatcher(model: model))
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Meeting Transcriber").font(.title2.bold())
-                if model.isDirty { Text("Edited").font(.caption).foregroundStyle(.orange) }
-                Spacer()
-                Text(model.status).foregroundStyle(.secondary)
-            }
-            if let notice = model.recoveredNotice {
-                Text(notice).font(.caption).foregroundStyle(.orange)
-            }
-            Text(model.modelMessage).font(.caption)
-            ProgressView(value: model.modelProgress)
-            Picker("Mode", selection: $model.mode) {
-                ForEach(RecordingMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .disabled(model.isRecording)
-            Text(model.mode.detail).font(.caption).foregroundStyle(.secondary)
-            if let suggestion = model.suggestedMode, suggestion != model.mode {
-                HStack {
-                    Text("No system audio detected. Switch to In-person / single mic?")
-                    Button("Use \(suggestion.title)") { model.mode = suggestion; model.suggestedMode = nil }
-                }
-                .padding(8)
-                .background(.yellow.opacity(0.15))
-            }
-            languageControls
-            if model.mode == .online {
-                processPicker
-            }
-            HStack {
-                Toggle(model.micEnabled ? "Mic on" : "Mic off", isOn: Binding(
-                    get: { model.micEnabled },
-                    set: { model.setMicEnabled($0) }
-                ))
-                .toggleStyle(.switch)
-                Picker("Input", selection: $model.preferredMicUID) {
-                    Text("System default").tag("")
-                    ForEach(model.inputDevices) { device in
-                        Text(device.name).tag(device.uid)
-                    }
-                }
-                .frame(width: 220)
-                .onChange(of: model.preferredMicUID) { _, uid in
-                    UserDefaults.standard.set(uid, forKey: "preferredMicUID")
-                }
-                Spacer()
-            }
-            .onAppear { model.refreshInputs() }
-            HStack {
-                Stepper(model.expectedSpeakers == 0 ? "Speakers: auto" : "Speakers: \(model.expectedSpeakers)",
-                        value: $model.expectedSpeakers, in: 0...12)
-                Spacer()
-                Button(model.isRecording ? "Stop" : "Start recording") {
-                    Task { if model.isRecording { await model.stop() } else { await model.start() } }
-                }
-                .disabled(!model.modelsReady)
-                Button("Enroll my voice") { Task { await model.enrollMe() } }
-                    .disabled(model.isRecording || !model.modelsReady)
-                Button("Import…") { model.importPanel() }
-                    .disabled(model.isRecording || !model.modelsReady)
-            }
-            if let err = model.errorMessage {
-                Text(err).foregroundStyle(.red).font(.caption)
-            }
-            Text(Permissions.systemAudioHelp).font(.caption2).foregroundStyle(.secondary)
+        .confirmationDialog("Move “\(trashing?.title ?? "")” to the Trash?", isPresented: Binding(get: { trashing != nil }, set: { if !$0 { trashing = nil } }), presenting: trashing) { meeting in
+            Button("Move to Trash", role: .destructive) { model.moveToTrash(meeting) }
+        } message: { _ in
+            Text("This includes the meeting's audio and transcript.")
         }
     }
 
-    private var languageControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            languageRow(title: model.mode == .online ? "My mic languages" : "Meeting languages", stream: $model.micLang)
-            if model.mode == .online {
-                languageRow(title: "System audio languages", stream: $model.systemLang)
-            }
+    @ViewBuilder private var detail: some View {
+        if model.isRecording {
+            RecordingView(meter: model.meter)
+        } else if model.processing != nil && model.selectedMeeting == nil {
+            ProcessingView()
+        } else if let meeting = model.selectedMeeting {
+            EditorView(meeting: meeting, playback: model.playback)
+        } else {
+            SetupView()
         }
     }
 
-    private func languageRow(title: String, stream: Binding<StreamLanguages>) -> some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Text(title).font(.caption)
-                Toggle("Auto-detect", isOn: stream.autoDetect)
-                Button("EN/HI/RU") { stream.wrappedValue.languages = ModelCatalog.defaultExpected }
-            }
-            ScrollView(.horizontal) {
-                HStack {
-                    ForEach(ModelCatalog.languages) { lang in
-                        Toggle(lang.name, isOn: Binding(
-                            get: { stream.wrappedValue.languages.contains(lang.code) },
-                            set: { on in
-                                var next = stream.wrappedValue
-                                if on { if !next.languages.contains(lang.code) { next.languages.append(lang.code) } }
-                                else { next.languages.removeAll { $0 == lang.code } }
-                                stream.wrappedValue = next
-                                Task { await model.refreshModels() }
-                            }
-                        ))
-                        .toggleStyle(.button)
-                    }
-                }
-            }
-        }
-    }
-
-    private var processPicker: some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Text("Tap specific apps (optional; empty = all system audio except this app)").font(.caption)
-                Button("Refresh apps") { model.refreshProcesses() }
-            }
-            ScrollView(.horizontal) {
-                HStack {
-                    ForEach(model.availableProcesses) { proc in
-                        Toggle(proc.name, isOn: Binding(
-                            get: { model.tapBundleIDs.contains(proc.bundleID) },
-                            set: { on in
-                                if on { model.tapBundleIDs.insert(proc.bundleID) }
-                                else { model.tapBundleIDs.remove(proc.bundleID) }
-                            }
-                        ))
-                        .toggleStyle(.button)
-                    }
-                }
-            }
-        }
-        .onAppear { model.refreshProcesses() }
-    }
-
-    private var livePane: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 8) {
-                if model.liveLines.isEmpty {
-                    Text(model.isRecording ? "Listening…" : "Start a recording, import a file, or pick a past meeting.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(model.liveLines) { line in
-                    Text("\(TranscriptExport.stamp(line.start))  \(line.speaker)  ·  \(line.language)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text(line.text)
-                }
-            }
-        }
-    }
-
-    private func editor(_ meeting: MeetingRecord) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            playbackBar
-            highlightBar
-            speakerRename(meeting)
-            audioFiles(meeting)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(meeting.lines) { line in
-                            segmentEditor(line, meeting: meeting)
-                                .id(line.id)
+    private var sidebar: some View {
+        List(selection: Binding(
+            get: { model.selectedMeeting?.id },
+            set: { id in if let id { model.selectMeeting(model.meetings.first { $0.id == id }) } }
+        )) {
+            Section("Meetings") {
+                ForEach(model.meetings) { meeting in
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(meeting.title).lineLimit(1)
+                            Text("\(meeting.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(clock(meeting.duration))")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
+                    } icon: {
+                        Image(systemName: meeting.mode == .online ? "video" : "person.2")
+                    }
+                    .tag(meeting.id)
+                    .contextMenu {
+                        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: meeting.folder)]) }
+                        Button("Move to Trash…", role: .destructive) { trashing = meeting }.disabled(model.busy)
                     }
                 }
-                .onChange(of: model.selectedLineID) { _, id in
-                    if let id { proxy.scrollTo(id, anchor: .center) }
+            }
+        }
+        .overlay {
+            if model.meetings.isEmpty {
+                ContentUnavailableView("No Meetings", systemImage: "waveform", description: Text("Recordings appear here."))
+            }
+        }
+        .navigationSplitViewColumnWidth(min: 220, ideal: 260)
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            if model.isRecording {
+                Button { Task { await model.stop() } } label: { Label("Stop", systemImage: "stop.fill") }
+                    .help("Stop and transcribe")
+                    .disabled(model.processing != nil)
+            } else {
+                if model.selectedMeeting != nil {
+                    Button { model.selectMeeting(nil) } label: { Label("New Recording", systemImage: "plus") }
+                        .help("Set up a new recording")
+                        .disabled(model.busy)
                 }
+                Button { model.importPanel() } label: { Label("Import", systemImage: "square.and.arrow.down") }
+                    .help("Import an audio or video file")
+                    .disabled(model.busy || !model.modelsReady)
+            }
+        }
+    }
+}
+
+func clock(_ seconds: Float) -> String {
+    let s = max(0, Int(seconds))
+    return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+}
+
+// MARK: - Messages
+
+struct BannerStack: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let text = model.errorMessage {
+                banner(text, symbol: "exclamationmark.triangle.fill", tint: .red) { model.errorMessage = nil }
+            }
+            if let text = model.captureWarning {
+                banner(text, symbol: "speaker.slash.fill", tint: .orange, close: nil)
             }
             if let pending = model.pendingCorrection {
                 HStack {
-                    Text("Remember “\(pending.0)” → “\(pending.1)” for future transcripts?")
+                    Text("Always replace “\(pending.0)” with “\(pending.1)” in future transcripts?")
+                    Spacer()
                     Button("Remember") { model.rememberCorrection() }
-                    Button("Not now") { model.pendingCorrection = nil }
+                    Button("Not Now") { model.pendingCorrection = nil }
                 }
-                .font(.caption)
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                .background(.quaternary)
+            }
+        }
+    }
+
+    private func banner(_ text: String, symbol: String, tint: Color, close: (() -> Void)?) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(text).textSelection(.enabled)
+            Spacer()
+            if text.contains("System Settings") {
+                Button("Open Settings") {
+                    let pane = text.contains("→ Microphone") ? "Privacy_Microphone" : "Privacy_ScreenCapture"
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
+                }
+            }
+            if let close {
+                Button(action: close) { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("Dismiss")
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(tint.opacity(0.12))
+    }
+}
+
+struct ProcessingView: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        VStack(spacing: 12) {
+            ProgressView(value: model.processingProgress).frame(width: 280)
+            Text(model.processing ?? "").foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - New recording
+
+struct SetupView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    Picker("Meeting type", selection: $model.mode) {
+                        ForEach(RecordingMode.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: model.mode) { Task { await model.refreshModels() } }
+                    Text(model.mode.detail).font(.callout).foregroundStyle(.secondary)
+                }
+                Section("Languages") {
+                    LanguageRow(title: model.mode == .online ? "You speak" : "Spoken in the room", stream: $model.micLang)
+                    if model.mode == .online { LanguageRow(title: "Others speak", stream: $model.systemLang) }
+                    Text("Choose only languages you expect. Fewer choices give better results.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                .onChange(of: model.languageUnion) { Task { await model.refreshModels() } }
+                Section("Audio") {
+                    Toggle("Record my microphone", isOn: Binding(get: { model.micEnabled }, set: { model.setMicEnabled($0) }))
+                    Picker("Microphone", selection: $model.preferredMicUID) {
+                        Text("System default").tag("")
+                        ForEach(model.inputDevices) { Text($0.name).tag($0.uid) }
+                    }
+                    .disabled(!model.micEnabled)
+                    .onChange(of: model.preferredMicUID) { _, uid in UserDefaults.standard.set(uid, forKey: "preferredMicUID") }
+                    if model.mode == .online {
+                        LabeledContent("Record sound from") { appMenu }
+                    }
+                }
+                Section("Speakers") {
+                    Stepper(value: $model.expectedSpeakers, in: 0...12) {
+                        LabeledContent("Number of people", value: model.expectedSpeakers == 0 ? "Automatic" : "\(model.expectedSpeakers), including you")
+                    }
+                    LabeledContent("Your voice") {
+                        HStack {
+                            if model.profiles.contains(where: \.isMe) { Label("Enrolled", systemImage: "checkmark").foregroundStyle(.secondary) }
+                            Button(model.profiles.contains(where: \.isMe) ? "Record Again" : "Enroll…") { Task { await model.enrollMe() } }
+                                .disabled(model.busy || !model.modelsReady)
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .disabled(model.busy)
+            Divider()
+            HStack {
+                if !model.modelsReady {
+                    if model.modelMessage.hasPrefix("Model setup failed") {
+                        Text(model.modelMessage).foregroundStyle(.red).lineLimit(2)
+                        Button("Try Again") { Task { await model.refreshModels() } }
+                    } else {
+                        ProgressView(value: model.modelProgress).frame(width: 120)
+                        Text(model.modelMessage).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer()
+                Button { Task { await model.start() } } label: {
+                    Label("Start Recording", systemImage: "record.circle").padding(.horizontal, 8)
+                }
+                .buttonStyle(.borderedProminent).tint(.red).controlSize(.large)
+                .keyboardShortcut("r")
+                .disabled(!model.modelsReady || model.busy)
+            }
+            .padding(16)
+        }
+        .onAppear {
+            model.refreshInputs()
+            model.refreshProcesses()
+        }
+    }
+
+    private var appMenu: some View {
+        Menu(model.tapBundleIDs.isEmpty ? "All apps" : "\(model.tapBundleIDs.count) selected") {
+            Button("All apps") { model.tapBundleIDs = [] }
+            Divider()
+            ForEach(apps, id: \.bundleID) { app in
+                Toggle(app.name, isOn: Binding(
+                    get: { model.tapBundleIDs.contains(app.bundleID) },
+                    set: { on in if on { model.tapBundleIDs.insert(app.bundleID) } else { model.tapBundleIDs.remove(app.bundleID) } }
+                ))
+            }
+            Divider()
+            Button("Refresh List") { model.refreshProcesses() }
+        }
+        .fixedSize()
+    }
+
+    private var apps: [AudioProcessInfo] {
+        var seen = Set<String>()
+        return model.availableProcesses.filter { !$0.bundleID.isEmpty && seen.insert($0.bundleID).inserted }
+    }
+}
+
+struct LanguageRow: View {
+    var title: String
+    @Binding var stream: StreamLanguages
+    @State private var open = false
+    @State private var search = ""
+
+    var body: some View {
+        LabeledContent(title) {
+            Button { open = true } label: {
+                Text(stream.languages.map(ModelCatalog.displayName).joined(separator: ", ")).lineLimit(1)
+            }
+            .popover(isPresented: $open, arrowEdge: .bottom) { picker }
+        }
+    }
+
+    private var picker: some View {
+        VStack(spacing: 0) {
+            TextField("Search languages", text: $search).textFieldStyle(.roundedBorder).padding(10)
+            List(matches) { lang in
+                Toggle(lang.name, isOn: Binding(
+                    get: { stream.languages.contains(lang.code) },
+                    set: { on in
+                        if on { stream.languages.append(lang.code) }
+                        // At least one language must stay chosen.
+                        else if stream.languages.count > 1 { stream.languages.removeAll { $0 == lang.code } }
+                        stream.autoDetect = stream.languages.count > 1
+                    }
+                ))
+            }
+        }
+        .frame(width: 260, height: 360)
+    }
+
+    private var matches: [LanguageOption] {
+        let found = search.isEmpty ? ModelCatalog.languages : ModelCatalog.languages.filter { $0.name.localizedCaseInsensitiveContains(search) }
+        return found.sorted { $0.name < $1.name }
+    }
+}
+
+// MARK: - Recording
+
+struct RecordingView: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var meter: RecordingMeter
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 20) {
+                Label(clock(Float(meter.elapsed)), systemImage: "record.circle.fill")
+                    .font(.title2.monospacedDigit()).foregroundStyle(.red)
+                Level(name: "Mic", symbol: model.micEnabled ? "mic.fill" : "mic.slash.fill", value: model.micEnabled ? meter.micLevel : 0)
+                if model.mode == .online { Level(name: "System", symbol: "speaker.wave.2.fill", value: meter.systemLevel) }
+                Spacer()
+                if model.mode == .online {
+                    Button(model.micEnabled ? "Turn Mic Off" : "Turn Mic On") { model.setMicEnabled(!model.micEnabled) }
+                        .help("Only affects this recording. You stay unmuted in the call.")
+                }
+                Button { Task { await model.stop() } } label: { Label("Stop", systemImage: "stop.fill") }
+                    .buttonStyle(.borderedProminent).tint(.red)
+                    .disabled(model.processing != nil)
+            }
+            .padding(16)
+            if model.suggestedMode == .inPerson {
+                Text("Everyone in the same room? Use In-person next time so each voice gets its own label.")
+                    .font(.callout).foregroundStyle(.secondary).padding(.bottom, 8)
+            }
+            Divider()
+            LiveTranscript(lines: model.liveLines)
+        }
+    }
+}
+
+struct Level: View {
+    var name: String
+    var symbol: String
+    var value: Float
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 18)
+            // -60…0 dB
+            ProgressView(value: Double(max(0, min(1, 1 + 20 * log10(max(value, 1e-6)) / 60)))).frame(width: 90)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name) level")
+    }
+}
+
+struct LiveTranscript: View {
+    var lines: [TranscriptLine]
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(line.speaker) · \(clock(line.start))").font(.caption).foregroundStyle(.secondary)
+                            Text(line.text).font(.system(size: 14)).textSelection(.enabled)
+                        }
+                        .id(i)
+                    }
+                }
+                .frame(maxWidth: 760, alignment: .leading)
+                .padding(20)
+                .frame(maxWidth: .infinity)
+            }
+            .overlay {
+                if lines.isEmpty { ContentUnavailableView("Listening…", systemImage: "waveform", description: Text("A more accurate transcript is made after you stop.")) }
+            }
+            .onChange(of: lines.last) { if !lines.isEmpty { proxy.scrollTo(lines.count - 1, anchor: .bottom) } }
+        }
+    }
+}
+
+// MARK: - Editor
+
+struct EditorView: View {
+    @EnvironmentObject var model: AppModel
+    var meeting: MeetingRecord
+    @ObservedObject var playback: PlaybackController
+    @AppStorage("showInspector") private var inspector = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let text = model.processing {
+                HStack {
+                    ProgressView(value: model.processingProgress).frame(width: 160)
+                    Text(text).foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                Divider()
+            }
+            transcript
+            Divider()
+            playbackBar
+        }
+        .inspector(isPresented: $inspector) {
+            InspectorView(meeting: meeting).inspectorColumnWidth(min: 220, ideal: 260, max: 340)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .secondaryAction) {
+                Menu {
+                    ForEach(HighlightKind.allCases) { kind in
+                        Button { model.addHighlight(kind: kind) } label: { Label(kind.title, systemImage: kind.symbol) }
+                    }
+                } label: { Label("Highlight", systemImage: "highlighter") }
+                    .help("Select words in the transcript, then choose a highlight")
+                    .disabled(!hasSelection)
+                Button { model.saveAs() } label: { Label("Export", systemImage: "square.and.arrow.up") }.help("Export transcript")
+                Button { model.showRetranscribe = true } label: { Label("Re-transcribe", systemImage: "arrow.clockwise") }
+                    .help("Transcribe again with other languages or speaker count")
+                    .disabled(model.busy)
+                Button { inspector.toggle() } label: { Label("Details", systemImage: "sidebar.right") }.help("Show or hide details")
+            }
+        }
+    }
+
+    private var hasSelection: Bool {
+        guard let sel = model.selectedTextRange else { return false }
+        return sel.1 < sel.2 && !model.busy
+    }
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    TextField("Title", text: Binding(get: { meeting.title }, set: { model.renameMeeting($0) }))
+                        .textFieldStyle(.plain).font(.title.bold())
+                    Text("\(meeting.createdAt.formatted(date: .long, time: .shortened)) · \(clock(meeting.duration))\(model.isDirty ? " · Edited" : "")")
+                        .foregroundStyle(.secondary).padding(.bottom, 12)
+                    ForEach(meeting.lines) { line in
+                        LineRow(line: line, meeting: meeting, playing: playback.followSegmentID == line.id, selected: model.selectedLineID == line.id)
+                            .id(line.id)
+                    }
+                    if meeting.lines.isEmpty && model.processing == nil {
+                        ContentUnavailableView {
+                            Label("No Speech Recognized", systemImage: "text.badge.xmark")
+                        } description: {
+                            Text("Play the audio to check it. If you can hear speech, transcribe again with only the languages spoken.")
+                        } actions: {
+                            Button("Re-transcribe…") { model.showRetranscribe = true }
+                        }
+                    }
+                }
+                .frame(maxWidth: 780, alignment: .leading)
+                .padding(20)
+                .frame(maxWidth: .infinity)
+                .disabled(model.processing != nil)
+            }
+            .onChange(of: playback.followSegmentID) { _, id in
+                if playback.isPlaying, let id { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) } }
+            }
+            .onChange(of: model.selectedLineID) { _, id in
+                // Clicking into a visible line must not move it; jumping from elsewhere should.
+                if let id, model.scrollToSelection { model.scrollToSelection = false; proxy.scrollTo(id, anchor: .center) }
             }
         }
     }
 
     private var playbackBar: some View {
-        HStack {
-            Button(model.playback.isPlaying ? "Pause" : "Play") { model.playback.toggle() }
-            Button("−5s") { model.playback.replayBackFive() }
-            Slider(value: Binding(
-                get: { Double(model.playback.currentTime) },
-                set: { model.playback.seek(Float($0)) }
-            ), in: 0...Double(max(model.playback.duration, 0.1)))
-            Text("\(TranscriptExport.stamp(model.playback.currentTime)) / \(TranscriptExport.stamp(model.playback.duration))")
-                .font(.caption.monospacedDigit())
+        HStack(spacing: 12) {
+            Button { playback.replayBackFive() } label: { Image(systemName: "gobackward.5") }.help("Back 5 seconds").accessibilityLabel("Back 5 seconds")
+            Button { playback.toggle() } label: { Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").frame(width: 18) }
+                .help(playback.isPlaying ? "Pause" : "Play").accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
+            Text(clock(playback.currentTime)).monospacedDigit().foregroundStyle(.secondary)
+            Slider(value: Binding(get: { Double(playback.currentTime) }, set: { playback.seek(Float($0)) }), in: 0...Double(max(playback.duration, 0.1)))
+                .accessibilityLabel("Position")
+            Text(clock(playback.duration)).monospacedDigit().foregroundStyle(.secondary)
         }
+        .buttonStyle(.borderless)
+        .disabled(!playback.hasAudio)
+        .padding(.horizontal, 16).padding(.vertical, 10)
     }
+}
 
-    private var highlightBar: some View {
-        HStack {
-            TextField("Note for highlight", text: $model.highlightNote)
-            ForEach(HighlightKind.allCases) { kind in
-                Button(kind.title) { model.addHighlight(kind: kind) }
-            }
-            Button("Split") {
-                if let sel = model.selectedTextRange { model.splitSelected(at: sel.1) }
-            }
-            Button("Merge next") { model.mergeWithNext() }
-            Button("Find…") { model.showFind = true }
-            Button("Re-transcribe…") { model.showRetranscribe = true }
-        }
-    }
+struct LineRow: View {
+    @EnvironmentObject var model: AppModel
+    var line: TranscriptLine
+    var meeting: MeetingRecord
+    var playing: Bool
+    var selected: Bool
 
-    private func segmentEditor(_ line: TranscriptLine, meeting: MeetingRecord) -> some View {
-        let following = model.playback.followSegmentID == line.id
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Button(TranscriptExport.stampPrecise(line.start)) {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Menu(meeting.displaySpeaker(line.speaker)) {
+                    ForEach(meeting.speakers, id: \.self) { speaker in Button(meeting.displaySpeaker(speaker)) { model.assignSpeaker(line.id, speaker) } }
+                    Divider()
+                    Button("New Speaker") { model.assignSpeaker(line.id, newSpeaker) }
+                }
+                .menuStyle(.borderlessButton).fixedSize().fontWeight(.semibold)
+                Button(clock(line.start)) {
                     model.selectedLineID = line.id
                     model.playback.seek(line.start)
                     model.playback.play()
                 }
-                Picker("Speaker", selection: Binding(
-                    get: { line.speaker },
-                    set: { model.assignSpeaker(line.id, $0) }
-                )) {
-                    ForEach(meeting.speakers, id: \.self) { Text(meeting.displaySpeaker($0)).tag($0) }
+                .buttonStyle(.plain).foregroundStyle(.secondary).monospacedDigit().help("Play from here")
+                if line.needsReview && !line.language.isEmpty {
+                    Label("Check", systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.orange)
+                        .help("The language was uncertain or the sentence was cut off")
                 }
-                .frame(width: 140)
-                Picker("Language", selection: Binding(
-                    get: { line.language },
-                    set: { model.setLanguage(line.id, $0) }
-                )) {
-                    ForEach(ModelCatalog.languages) { Text($0.name).tag($0.code) }
-                }
-                .frame(width: 140)
-                Button("Re-transcribe segment") {
-                    Task { await model.retranscribeSegment(line.id, language: line.language) }
-                }
-                if line.needsReview {
-                    Text("Check").font(.caption2).padding(3).background(.orange.opacity(0.25))
+                Spacer()
+                actions
+            }
+            TranscriptTextView(
+                text: line.text,
+                highlights: meeting.highlights.filter { $0.lineID == line.id },
+                editable: !model.busy,
+                onChange: { model.updateLineText(line.id, $0) },
+                onSelect: { model.selectedTextRange = (line.id, $0, $1) },
+                onFocus: { model.selectedLineID = line.id },
+                onEnd: { model.finishedEditing(line.id) }
+            )
+        }
+        .padding(10)
+        .background(playing ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(selected ? Color.accentColor.opacity(0.5) : .clear))
+    }
+
+    private var newSpeaker: String {
+        var n = 1
+        while meeting.speakers.contains("Speaker \(n)") { n += 1 }
+        return "Speaker \(n)"
+    }
+
+    private var actions: some View {
+        Menu {
+            Button("Split at Cursor") {
+                model.selectedLineID = line.id
+                if let sel = model.selectedTextRange, sel.0 == line.id { model.splitSelected(at: sel.1) }
+            }
+            .disabled(model.selectedTextRange?.0 != line.id)
+            Button("Merge with Next") { model.selectedLineID = line.id; model.mergeWithNext() }
+                .disabled(meeting.lines.last?.id == line.id)
+            Divider()
+            Menu("Transcribe Again In") {
+                ForEach(languages, id: \.self) { code in
+                    Button(ModelCatalog.displayName(code)) { Task { await model.retranscribeSegment(line.id, language: code) } }
                 }
             }
-            TextEditor(text: Binding(
-                get: { line.text },
-                set: { model.updateLineText(line.id, $0) }
-            ))
-            .font(.body)
-            .frame(minHeight: 44)
-            .overlay(highlightOverlay(line, meeting: meeting), alignment: .topLeading)
-            .onTapGesture { model.selectedLineID = line.id }
-        }
-        .padding(8)
-        .background(following ? Color.yellow.opacity(0.18) : (line.needsReview ? Color.orange.opacity(0.08) : Color.clear))
-        .overlay(RoundedRectangle(cornerRadius: 6).stroke(model.selectedLineID == line.id ? Color.accentColor : Color.clear))
-    }
-
-    private func highlightOverlay(_ line: TranscriptLine, meeting: MeetingRecord) -> some View {
-        let marks = meeting.highlights.filter { $0.lineID == line.id }
-        return Text(marks.isEmpty ? "" : marks.map(\.kind.title).joined(separator: " · "))
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .padding(.top, 2)
-    }
-
-    private func speakerRename(_ meeting: MeetingRecord) -> some View {
-        VStack(alignment: .leading) {
-            Text("Rename speakers").font(.headline)
-            ForEach(meeting.speakers, id: \.self) { speaker in
-                HStack {
-                    Text(speaker).frame(width: 120, alignment: .leading)
-                    TextField("Display name", text: Binding(
-                        get: { meeting.displaySpeaker(speaker) },
-                        set: { model.renameSpeaker(from: speaker, to: $0) }
-                    ))
-                }
+            Menu("Adjust Timing") {
+                Button("Start 0.2 s Earlier") { nudge(-0.2, 0) }
+                Button("Start 0.2 s Later") { nudge(0.2, 0) }
+                Button("End 0.2 s Earlier") { nudge(0, -0.2) }
+                Button("End 0.2 s Later") { nudge(0, 0.2) }
             }
-        }
+        } label: { Image(systemName: "ellipsis") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("Line actions")
     }
 
-    private func audioFiles(_ meeting: MeetingRecord) -> some View {
-        HStack {
-            Text("Audio: \(meeting.audioFiles.joined(separator: ", "))").font(.caption)
-            Button("Reveal in Finder") { model.revealAudio() }
-            Button("Export Audio…") { model.exportAudio() }
-        }
+    private var languages: [String] {
+        Array(Set(meeting.languages + [line.language])).filter { !$0.isEmpty }.sorted()
     }
 
-    private func highlightsSidebar(_ meeting: MeetingRecord) -> some View {
-        VStack(alignment: .leading) {
-            Text("Highlights").font(.headline).padding(.top, 16)
-            List(meeting.highlights) { h in
-                Button {
-                    model.jumpToHighlight(h)
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text(h.kind.title).font(.caption).foregroundStyle(.secondary)
-                        Text(h.snippet)
-                        if !h.note.isEmpty { Text(h.note).font(.caption) }
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 8)
+    private func nudge(_ start: Float, _ end: Float) {
+        model.selectedLineID = line.id
+        model.nudgeTimestamps(startDelta: start, endDelta: end)
     }
 }
+
+struct InspectorView: View {
+    @EnvironmentObject var model: AppModel
+    var meeting: MeetingRecord
+
+    var body: some View {
+        Form {
+            Section("Speakers") {
+                ForEach(meeting.speakers, id: \.self) { speaker in SpeakerField(speaker: speaker, name: meeting.displaySpeaker(speaker)) }
+            }
+            Section("Highlights") {
+                TextField("Note for the next highlight", text: $model.highlightNote)
+                if meeting.highlights.isEmpty {
+                    Text("Select words in the transcript, then choose Highlight.").font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(meeting.highlights) { h in
+                    Button { model.jumpToHighlight(h) } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(h.kind.title, systemImage: h.kind.symbol).font(.caption).foregroundStyle(.secondary)
+                            Text(h.snippet).lineLimit(3)
+                            if !h.note.isEmpty { Text(h.note).font(.callout).foregroundStyle(.secondary) }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu { Button("Remove Highlight") { model.removeHighlight(h.id) } }
+                }
+            }
+            Section("Audio") {
+                Button("Show Files in Finder") { model.revealAudio() }
+                Button("Export Audio…") { model.exportAudio() }
+            }
+        }
+        .formStyle(.grouped)
+        .disabled(model.busy)
+    }
+}
+
+/// Commits a rename once, on Return or when focus leaves, instead of once per keystroke.
+struct SpeakerField: View {
+    @EnvironmentObject var model: AppModel
+    var speaker: String
+    var name: String
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField(speaker, text: $draft)
+            .focused($focused)
+            .onAppear { draft = name }
+            .onChange(of: name) { draft = name }
+            .onChange(of: focused) { if !focused { commit() } }
+            .onSubmit(commit)
+    }
+
+    private func commit() {
+        let clean = draft.trimmingCharacters(in: .whitespaces)
+        if clean.isEmpty { draft = name } else if clean != name { model.renameSpeaker(from: speaker, to: clean) }
+    }
+}
+
+// MARK: - Sheets
 
 struct FindReplaceSheet: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Find & Replace").font(.headline)
+        Form {
             TextField("Find", text: $model.findText)
-            TextField("Replace", text: $model.replaceText)
-            Toggle("Case sensitive", isOn: $model.findCase)
-            Toggle("Whole word", isOn: $model.findWholeWord)
-            HStack {
-                Button("Replace all") { model.applyFindReplace(); model.showFind = false }
-                Button("Close") { model.showFind = false }
-            }
+            TextField("Replace with", text: $model.replaceText)
+            Toggle("Match case", isOn: $model.findCase)
+            Toggle("Whole words only", isOn: $model.findWholeWord)
         }
-        .padding(20)
-        .frame(width: 360)
+        .formStyle(.grouped)
+        .frame(width: 400)
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Spacer()
+                Button("Cancel") { model.showFind = false }.keyboardShortcut(.cancelAction)
+                Button("Replace All") { model.applyFindReplace(); model.showFind = false }
+                    .keyboardShortcut(.defaultAction).disabled(model.findText.isEmpty)
+            }
+            .padding(16)
+        }
     }
 }
 
 struct RetranscribeSheet: View {
     @EnvironmentObject var model: AppModel
+    var meeting: MeetingRecord
+    @State private var mic: StreamLanguages
+    @State private var system: StreamLanguages
+    @State private var speakers: Int
+
+    init(meeting: MeetingRecord) {
+        self.meeting = meeting
+        _mic = State(initialValue: meeting.micLanguages)
+        _system = State(initialValue: meeting.systemLanguages)
+        _speakers = State(initialValue: meeting.expectedSpeakers ?? 0)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Re-transcribe with different languages").font(.headline)
-            Text("Uses the language choices in the main window.")
-            Button("Re-transcribe") {
-                Task { await model.retranscribeSelected(); model.showRetranscribe = false }
+        Form {
+            Section {
+                LanguageRow(title: meeting.mode == .online ? "You speak" : "Spoken in the room", stream: $mic)
+                if meeting.mode == .online { LanguageRow(title: "Others speak", stream: $system) }
+                Stepper(value: $speakers, in: 0...12) {
+                    LabeledContent("Number of people", value: speakers == 0 ? "Automatic" : "\(speakers), including you")
+                }
+            } footer: {
+                Text("This replaces the transcript, including your edits and highlights. You can undo it until you open another meeting.")
             }
-            Button("Cancel") { model.showRetranscribe = false }
         }
-        .padding(20)
-        .frame(width: 360)
+        .formStyle(.grouped)
+        .frame(width: 460)
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Spacer()
+                Button("Cancel") { model.showRetranscribe = false }.keyboardShortcut(.cancelAction)
+                Button("Re-transcribe") {
+                    model.showRetranscribe = false
+                    Task { await model.retranscribeSelected(mic: mic, system: system, speakers: speakers) }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(16)
+        }
     }
 }
 
-struct SettingsSheet: View {
+struct SettingsView: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Settings").font(.headline)
-            Toggle("Save audio as AAC .m4a (WAV is always kept as the working copy)", isOn: $model.audioFormatM4A)
-            Stepper(model.autoDeleteDays == 0 ? "Auto-delete audio: off" : "Auto-delete audio after \(model.autoDeleteDays) days",
-                    value: $model.autoDeleteDays, in: 0...365)
-            TextField("Storage folder (empty = Documents/MeetingTranscriber)", text: $model.storageFolder)
-            TextField("Auto-save Markdown folder (optional)", text: $model.autoSaveFolder)
-            Text("Correction list").font(.headline)
-            ForEach(model.corrections) { rule in
-                Text("\(rule.from) → \(rule.to)")
+        Form {
+            Section("Storage") {
+                folderRow("Meetings folder", path: $model.storageFolder, fallback: "Documents/MeetingTranscriber")
+                folderRow("Also save Markdown to", path: $model.autoSaveFolder, fallback: "Off")
+                Toggle("Keep a smaller AAC copy of the audio", isOn: $model.audioFormatM4A)
+                Stepper(value: $model.autoDeleteDays, in: 0...365) {
+                    LabeledContent("Delete audio after", value: model.autoDeleteDays == 0 ? "Never" : "\(model.autoDeleteDays) days")
+                }
             }
-            HStack {
-                Button("Save") { model.persistSettings(); model.showSettings = false }
-                Button("Close") { model.showSettings = false }
+            Section("Remembered corrections") {
+                if model.corrections.isEmpty { Text("Fix a word in a transcript to add one.").foregroundStyle(.secondary) }
+                ForEach(model.corrections) { rule in
+                    LabeledContent("\(rule.from) → \(rule.to)") { Button("Remove") { model.removeCorrection(rule.id) } }
+                }
             }
         }
-        .padding(20)
-        .frame(width: 460)
+        .formStyle(.grouped)
+        .frame(width: 520, height: 420)
+        .onChange(of: [model.storageFolder, model.autoSaveFolder, "\(model.audioFormatM4A)", "\(model.autoDeleteDays)"]) { model.persistSettings() }
+    }
+
+    private func folderRow(_ title: String, path: Binding<String>, fallback: String) -> some View {
+        LabeledContent(title) {
+            HStack {
+                Text(path.wrappedValue.isEmpty ? fallback : (path.wrappedValue as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.middle)
+                Button("Choose…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.canCreateDirectories = true
+                    if panel.runModal() == .OK, let url = panel.url { path.wrappedValue = url.path }
+                }
+                if !path.wrappedValue.isEmpty { Button("Reset") { path.wrappedValue = "" } }
+            }
+            .disabled(model.busy)
+        }
     }
 }
 
 struct MenuBarView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
     var body: some View {
-        VStack(alignment: .leading) {
-            Text(model.isRecording ? "Recording…" : "Idle")
-            Button(model.isRecording ? "Stop" : "Start") {
-                Task { if model.isRecording { await model.stop() } else { await model.start() } }
-            }
-            Button(model.micEnabled ? "Turn mic off" : "Turn mic on") {
-                model.setMicEnabled(!model.micEnabled)
-            }
-            Divider()
-            Button("Quit") { NSApplication.shared.terminate(nil) }
+        if model.isRecording {
+            Button("Stop Recording") { Task { await model.stop() } }.disabled(model.processing != nil)
+        } else {
+            Button("Start Recording") { Task { await model.start(); if model.errorMessage != nil { show() } } }
+                .disabled(model.busy || !model.modelsReady)
         }
-        .padding(8)
+        Button(model.micEnabled ? "Turn Microphone Off" : "Turn Microphone On") { model.setMicEnabled(!model.micEnabled) }
+        Divider()
+        Button("Show Window", action: show)
+        Button("Quit") { NSApplication.shared.terminate(nil) }
     }
-}
 
-struct KeyCatcher: NSViewRepresentable {
-    var model: AppModel
-    func makeNSView(context: Context) -> NSView {
-        let view = KeyView()
-        view.model = model
-        DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
-        return view
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-final class KeyView: NSView {
-    weak var model: AppModel?
-    override var acceptsFirstResponder: Bool { true }
-    override func keyDown(with event: NSEvent) {
-        guard let model else { return super.keyDown(with: event) }
-        if event.modifierFlags.contains(.command) {
-            if event.charactersIgnoringModifiers == "z" {
-                if event.modifierFlags.contains(.shift) { model.redo() } else { model.undo() }
-                return
-            }
-            if event.charactersIgnoringModifiers == "f" { model.showFind = true; return }
-            if event.charactersIgnoringModifiers == "s" {
-                if event.modifierFlags.contains(.shift) { model.saveAs() } else { model.saveMeeting() }
-                return
-            }
-        }
-        switch event.keyCode {
-        case 49: model.playback.toggle()
-        case 123 where event.modifierFlags.contains(.option): model.playback.replayBackFive()
-        case 124: model.nextSegment()
-        case 123: model.prevSegment()
-        default: super.keyDown(with: event)
-        }
+    private func show() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
     }
 }

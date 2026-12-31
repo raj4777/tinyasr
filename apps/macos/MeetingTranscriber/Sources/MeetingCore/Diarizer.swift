@@ -51,48 +51,52 @@ public final class Diarizer: @unchecked Sendable {
         return l2(emb)
     }
 
+    /// `ranges` are the stretches (in samples) that hold recognized words.
     public func diarize(
         audio: [Float],
+        ranges: [(Int, Int)],
         expectedSpeakers: Int?,
         labelPrefix: String,
         matchMe: Bool
     ) throws -> [SpeakerTurn] {
-        let ranges = AudioMath.speechRanges(audio)
-        var windows: [(Int, Int, [Float])] = []
-        let win = 16_000 * 3 / 2
-        let hop = 16_000 * 3 / 4
-        for (s, e) in ranges {
-            if e - s <= win + 1600 {
-                if let emb = try? embed(audio: Array(audio[s..<e])) {
-                    windows.append((s, e, emb))
-                }
-            } else {
-                var t = s
-                while t < e {
-                    let u = min(e, t + win)
-                    if u - t >= 16_000 / 2, let emb = try? embed(audio: Array(audio[t..<u])) {
-                        windows.append((t, u, emb))
-                    }
-                    if u == e { break }
-                    t += hop
-                }
+        var windows: [(start: Int, end: Int, embedding: [Float])] = []
+        let win = 16_000 * 2
+        let minimum = 16_000 / 2
+        for (rawStart, rawEnd) in ranges {
+            // Word times are tight; a little margin helps short lines.
+            let s = max(0, rawStart - 1600)
+            let e = min(audio.count, rawEnd + 1600)
+            guard e - s >= minimum else { continue }
+            let parts = max(1, Int((Double(e - s) / Double(win)).rounded()))
+            for i in 0..<parts {
+                let a = s + (e - s) * i / parts
+                let b = s + (e - s) * (i + 1) / parts
+                if let emb = try? embed(audio: Array(audio[a..<b])) { windows.append((a, b, emb)) }
             }
         }
         guard !windows.isEmpty else { return [] }
-        let labels = cluster(windows.map(\.2), expected: expectedSpeakers)
+        let seconds = windows.map { Float($0.end - $0.start) / 16000 }
+        let labels = SpeakerClustering.cluster(windows.map(\.embedding), seconds: seconds, expected: expectedSpeakers)
+
+        // Match enrolled voices per cluster, not per window: one noisy window must not rename a turn.
+        var names: [Int: String] = [:]
+        for label in Set(labels) {
+            var center = [Float](repeating: 0, count: 256)
+            for (i, w) in windows.enumerated() where labels[i] == label {
+                for k in 0..<256 { center[k] += w.embedding[k] * seconds[i] }
+            }
+            names[label] = matchProfile(l2(center), onlyMe: matchMe) ?? (matchMe ? matchProfile(l2(center), onlyMe: false) : nil)
+        }
         var turns: [SpeakerTurn] = []
         for (i, w) in windows.enumerated() {
-            var name = "\(labelPrefix) \(labels[i] + 1)"
-            if matchMe, let me = matchProfile(w.2, onlyMe: true) {
-                name = me
-            } else if let enrolled = matchProfile(w.2, onlyMe: false) {
-                name = enrolled
-            }
-            if var last = turns.last, last.speaker == name, Float(w.0) / 16000 - last.end < 0.4 {
-                last.end = Float(w.1) / 16000
+            let name = names[labels[i]] ?? "\(labelPrefix) \(labels[i] + 1)"
+            let start = Float(w.start) / 16000
+            let end = Float(w.end) / 16000
+            if var last = turns.last, last.speaker == name, start - last.end < 0.4 {
+                last.end = end
                 turns[turns.count - 1] = last
             } else {
-                turns.append(SpeakerTurn(start: Float(w.0) / 16000, end: Float(w.1) / 16000, speaker: name, embeddingIndex: labels[i]))
+                turns.append(SpeakerTurn(start: start, end: end, speaker: name, embeddingIndex: labels[i]))
             }
         }
         return turns
@@ -109,44 +113,6 @@ public final class Diarizer: @unchecked Sendable {
         return best?.0
     }
 
-    private func cluster(_ embeddings: [[Float]], expected: Int?) -> [Int] {
-        let n = embeddings.count
-        if n == 1 { return [0] }
-        var clusters = Array(0..<n)
-        func members(_ c: Int) -> [Int] { clusters.indices.filter { clusters[$0] == c } }
-        func centroid(_ ids: [Int]) -> [Float] {
-            var c = [Float](repeating: 0, count: embeddings[0].count)
-            for i in ids {
-                for k in 0..<c.count { c[k] += embeddings[i][k] }
-            }
-            return l2(c)
-        }
-        func dist(_ a: Int, _ b: Int) -> Float {
-            1 - cosine(centroid(members(a)), centroid(members(b)))
-        }
-
-        let target = expected.map { max(1, $0) }
-        let threshold: Float = 0.45
-        while true {
-            let uniq = Array(Set(clusters)).sorted()
-            if let target, uniq.count <= target { break }
-            if uniq.count <= 1 { break }
-            var best = (Float.greatestFiniteMagnitude, 0, 0)
-            for i in 0..<uniq.count {
-                for j in (i + 1)..<uniq.count {
-                    let d = dist(uniq[i], uniq[j])
-                    if d < best.0 { best = (d, uniq[i], uniq[j]) }
-                }
-            }
-            if target == nil && best.0 > threshold { break }
-            if target != nil && uniq.count <= target! { break }
-            for i in 0..<n where clusters[i] == best.2 { clusters[i] = best.1 }
-        }
-        let uniq = Array(Set(clusters)).sorted()
-        var remap: [Int: Int] = [:]
-        for (i, c) in uniq.enumerated() { remap[c] = i }
-        return clusters.map { remap[$0]! }
-    }
 }
 
 public enum DiarizerError: Error, LocalizedError {

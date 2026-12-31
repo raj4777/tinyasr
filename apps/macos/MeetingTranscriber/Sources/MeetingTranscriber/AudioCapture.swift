@@ -14,7 +14,9 @@ final class MicCapture {
     private var engine = AVAudioEngine()
     private var converter: AVAudioConverter?
     private var observer: NSObjectProtocol?
-    var onSamples: (([Float]) -> Void)?
+    /// Samples plus the host uptime (seconds) at which the chunk ended.
+    var onSamples: (([Float], TimeInterval) -> Void)?
+    var onError: ((String) -> Void)?
     /// `nil` means follow the system default input without changing that default.
     var preferredDeviceUID: String?
     private var running = false
@@ -49,19 +51,24 @@ final class MicCapture {
     }
 
     func stop() {
+        // Even reading `engine.inputNode` opens the microphone and can raise the permission prompt,
+        // so an engine that was never started must be left alone.
+        guard running else { return }
         running = false
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        engine = AVAudioEngine()
     }
 
     private func restartAfterDeviceChange() {
         guard running else { return }
+        if let observer { NotificationCenter.default.removeObserver(observer) }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         engine = AVAudioEngine()
-        try? startEngine()
+        do { try startEngine() } catch { onError?("The microphone stopped after a device change: \(error.localizedDescription)") }
         observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
@@ -122,7 +129,7 @@ final class MicCapture {
             return buffer
         }
         guard error == nil, let ch = out.floatChannelData else { return }
-        onSamples?(Array(UnsafeBufferPointer(start: ch[0], count: Int(out.frameLength))))
+        onSamples?(Array(UnsafeBufferPointer(start: ch[0], count: Int(out.frameLength))), ProcessInfo.processInfo.systemUptime)
     }
 
     private static func inputChannelCount(_ id: AudioDeviceID) -> Int {
@@ -167,9 +174,16 @@ struct AudioProcessInfo: Identifiable, Hashable {
 
 /// System audio via Core Audio process taps (macOS 14.2+). Needs System Audio Recording Only,
 /// not Screen Recording.
-final class SystemAudioCapture {
-    var onSamples: (([Float]) -> Void)?
+final class SystemAudioCapture: @unchecked Sendable {
+    /// Samples plus the host uptime (seconds) at which the chunk ended.
+    var onSamples: (([Float], TimeInterval) -> Void)?
+    var onError: ((String) -> Void)?
     var includeBundleIDs: [String] = []
+    /// Output device the current aggregate is clocked from.
+    private var clockUID: String?
+    private var converter: AVAudioConverter?
+    private var converterInput: AVAudioFormat?
+    private static let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -180,15 +194,28 @@ final class SystemAudioCapture {
     private var tapFormat = AudioStreamBasicDescription()
 
     func start() throws {
-        running = true
-        try startTap()
+        try ioQueue.sync {
+            running = true
+            do { try startTap() } catch {
+                running = false
+                stopTap()
+                throw error
+            }
+        }
         listenForDeviceChanges()
     }
 
     func stop() {
-        running = false
-        stopTap()
         removeDeviceListeners()
+        ioQueue.sync {
+            running = false
+            stopTap()
+        }
+    }
+
+    /// Tears down and recreates the tap, e.g. when it stopped delivering audio.
+    func restart() {
+        ioQueue.async { [weak self] in self?.rebuild(attempt: 0) }
     }
 
     static func audioProcesses() -> [AudioProcessInfo] {
@@ -269,6 +296,7 @@ final class SystemAudioCapture {
             throw CaptureError.tap("Could not create the tap aggregate device (\(aggStatus)).")
         }
         aggregateID = newAgg
+        clockUID = outputUID
 
         var newProc: AudioDeviceIOProcID?
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&newProc, aggregateID, ioQueue) { [weak self] _, inputData, _, _, _ in
@@ -296,6 +324,9 @@ final class SystemAudioCapture {
             AudioHardwareDestroyProcessTap(tapID)
         }
         procID = nil
+        clockUID = nil
+        converter = nil
+        converterInput = nil
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
@@ -304,12 +335,13 @@ final class SystemAudioCapture {
         removeDeviceListeners()
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self, self.running else { return }
-            // Rebuild the clock/aggregate for the new speakers, headphones, AirPods, or USB device.
-            // The process tap itself follows app output, not a single hardware device.
-            try? self.startTap()
+            // Rebuild only when the default output really moved to another device. Creating our own
+            // aggregate also changes the device list, so listening to that list would loop forever.
+            guard let uid = try? self.defaultOutputUID(), uid != self.clockUID else { return }
+            self.rebuild(attempt: 0)
         }
         deviceListener = block
-        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice] {
             var address = AudioObjectPropertyAddress(
                 mSelector: selector,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -319,9 +351,26 @@ final class SystemAudioCapture {
         }
     }
 
+    /// Runs on `ioQueue`. A device that is still appearing (AirPods) can fail at first, so retry.
+    private func rebuild(attempt: Int) {
+        guard running else { return }
+        do {
+            try startTap()
+        } catch {
+            stopTap()
+            if attempt < 5 {
+                ioQueue.asyncAfter(deadline: .now() + 0.5 * Double(attempt + 1)) { [weak self] in
+                    self?.rebuild(attempt: attempt + 1)
+                }
+            } else {
+                onError?("System audio stopped: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private func removeDeviceListeners() {
         guard let deviceListener else { return }
-        for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices] {
+        for selector in [kAudioHardwarePropertyDefaultOutputDevice] {
             var address = AudioObjectPropertyAddress(
                 mSelector: selector,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -349,10 +398,36 @@ final class SystemAudioCapture {
                 mono.append(s / Float(channels))
             }
         }
-        if rate != 16_000 {
-            mono = WAV.resample(mono, from: rate, to: 16_000)
+        if rate != 16_000 { mono = resample(mono, from: Double(rate)) }
+        if !mono.isEmpty { onSamples?(mono, ProcessInfo.processInfo.systemUptime) }
+    }
+
+    /// Keeps converter state between callbacks, so chunk edges do not click and highs do not alias.
+    private func resample(_ input: [Float], from rate: Double) -> [Float] {
+        guard !input.isEmpty else { return [] }
+        if converter == nil || converterInput?.sampleRate != rate {
+            guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false) else { return [] }
+            converterInput = format
+            converter = AVAudioConverter(from: format, to: Self.outFormat)
         }
-        if !mono.isEmpty { onSamples?(mono) }
+        guard let converter, let format = converterInput,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(input.count)),
+              let out = AVAudioPCMBuffer(pcmFormat: Self.outFormat, frameCapacity: AVAudioFrameCount(Double(input.count) * 16_000 / rate) + 32) else { return [] }
+        buffer.frameLength = AVAudioFrameCount(input.count)
+        input.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: input.count) }
+        var consumed = false
+        var error: NSError?
+        converter.convert(to: out, error: &error) { _, status in
+            if consumed {
+                status.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            status.pointee = .haveData
+            return buffer
+        }
+        guard error == nil, let ch = out.floatChannelData else { return [] }
+        return Array(UnsafeBufferPointer(start: ch[0], count: Int(out.frameLength)))
     }
 
     private func processObject(for pid: pid_t) -> AudioObjectID? {
@@ -404,14 +479,13 @@ final class SystemAudioCapture {
 enum CaptureError: Error, LocalizedError {
     case format
     case tap(String)
-    case systemAudioDenied
+    case missingAudio
 
     var errorDescription: String? {
         switch self {
         case .format: return "Could not create a 16 kHz audio format"
         case .tap(let s): return s
-        case .systemAudioDenied:
-            return "System audio recording is not allowed. Open System Settings → Privacy & Security → Screen & System Audio Recording → System Audio Recording Only, enable Meeting Transcriber, then try again."
+        case .missingAudio: return "The audio for this meeting is no longer on disk."
         }
     }
 }
@@ -422,6 +496,4 @@ enum Permissions {
             AVCaptureDevice.requestAccess(for: .audio) { cont.resume(returning: $0) }
         }
     }
-
-    static let systemAudioHelp = "If macOS asks, allow System Audio Recording. If it was denied, open System Settings → Privacy & Security → Screen & System Audio Recording → System Audio Recording Only and enable Meeting Transcriber."
 }

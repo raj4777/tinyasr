@@ -77,6 +77,28 @@ public final class TinyASREngine: @unchecked Sendable {
         return (String(cString: lang), p)
     }
 
+    /// Probability of each candidate for this audio, or nil when it holds no speech.
+    /// Asking tinylid_detect about one candidate at a time does not work: it folds close languages
+    /// (Hindi, Marathi) into whichever one is listed. Restricting to the full list keeps them apart.
+    public func languageScores(audio: [Float], candidates: [String]) -> [Float]? {
+        lock.lock(); defer { lock.unlock() }
+        guard let lid, !audio.isEmpty else { return nil }
+        var speech = [Float](repeating: 0, count: audio.count)
+        let heard = Int(tinylid_speech(lid, audio, audio.count, &speech))
+        guard heard >= 16_000 / 2 else { return nil }
+        let classes = Int(tinylid_num_languages(lid))
+        var probs = [Float](repeating: 0, count: classes)
+        guard tinylid_predict_parallel(lid, speech, heard, 16_000, 1, &probs) == 0 else { return nil }
+        var limited = [Float](repeating: 0, count: classes)
+        guard tinylid_restrict(lid, probs, candidates.joined(separator: ","), &limited) == 0 else { return nil }
+        func base(_ code: String) -> Substring { code.split(separator: "-").first ?? "" }
+        let names = (0..<classes).map { tinylid_language(lid, UInt32($0)).map { String(cString: $0) } ?? "" }
+        return candidates.map { code in
+            if let exact = names.firstIndex(of: code) { return limited[exact] }
+            return names.indices.reduce(0) { base(names[$1]) == base(code) ? $0 + limited[$1] : $0 }
+        }
+    }
+
     public func transcribeFile(pcm: [Float], language: String, progress: ((Float) -> Void)? = nil) throws -> [ASRWord] {
         guard let opt = ModelCatalog.option(for: language) else { throw EngineError.language(language) }
         let model = try loadModel(file: opt.modelFile)

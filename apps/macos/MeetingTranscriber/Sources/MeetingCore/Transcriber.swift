@@ -71,16 +71,13 @@ public final class MeetingTranscriber: @unchecked Sendable {
         var lines: [TranscriptLine] = []
         if AudioMath.rms(mic) > 0.001 {
             progress("Transcribing microphone", 0.05)
-            var micLines = try transcribeTrack(
+            let micLines = try transcribeTrack(
                 pcm: mic,
                 source: "mic",
                 defaultSpeaker: options.mode == .online ? "Me" : "Speaker",
                 stream: options.micLanguages,
                 progress: { p in progress("Transcribing microphone", 0.05 + 0.4 * Double(p)) }
             )
-            if options.mode == .online, let system {
-                micLines = EchoGate.suppressBleed(lines: micLines, mic: mic, system: system)
-            }
             lines.append(contentsOf: micLines)
         }
 
@@ -94,6 +91,7 @@ public final class MeetingTranscriber: @unchecked Sendable {
                 progress: { p in progress("Transcribing system audio", 0.5 + 0.3 * Double(p)) }
             )
             lines.append(contentsOf: sysLines)
+            lines = EchoGate.suppressBleed(lines: lines, mic: mic, system: system)
         }
 
         progress("Identifying speakers", 0.85)
@@ -118,7 +116,7 @@ public final class MeetingTranscriber: @unchecked Sendable {
             }
             let offset = Float(chunk.start) / 16000
             // Keep short lines so later speaker assignment can split turns.
-            lines.append(contentsOf: linesFrom(words: words, offset: offset, language: chunk.language, confidence: chunk.confidence, speaker: defaultSpeaker, source: source, pause: 0.35, maxWords: 12))
+            lines.append(contentsOf: Self.linesFrom(words: words, offset: offset, language: chunk.language, confidence: chunk.confidence(at:), speaker: defaultSpeaker, source: source, pause: 0.35, maxWords: 12))
         }
         progress(1)
         return lines
@@ -128,7 +126,17 @@ public final class MeetingTranscriber: @unchecked Sendable {
         var start: Int
         var end: Int
         var language: String
-        var confidence: Float
+        /// Speech windows inside the chunk with the chosen language's share among the candidates.
+        var windows: [(start: Int, end: Int, confidence: Float)]
+
+        func confidence(at time: Float) -> Float {
+            let t = Int(time * 16000)
+            return windows.min { distance($0, t) < distance($1, t) }?.confidence ?? 1
+        }
+
+        private func distance(_ w: (start: Int, end: Int, confidence: Float), _ t: Int) -> Int {
+            t < w.start ? w.start - t : max(0, t - w.end)
+        }
     }
 
     public func retranscribeSegment(pcm: [Float], start: Float, end: Float, language: String) throws -> String {
@@ -140,56 +148,81 @@ public final class MeetingTranscriber: @unchecked Sendable {
     }
 
     private func languageChunks(pcm: [Float], stream: StreamLanguages) -> [LangChunk] {
-        if !stream.autoDetect, let only = stream.languages.first, stream.languages.count == 1 {
-            return [LangChunk(start: 0, end: pcm.count, language: only, confidence: 1)]
+        if stream.languages.count == 1 {
+            return [LangChunk(start: 0, end: pcm.count, language: stream.languages[0], windows: [])]
         }
-        let ranges = AudioMath.speechRanges(pcm)
-        if ranges.isEmpty {
-            let lang = stream.languages.first ?? "en"
-            return [LangChunk(start: 0, end: pcm.count, language: lang, confidence: 0)]
-        }
-        var labeled: [LangChunk] = []
+        // Windows without speech (music, noise, silence) say nothing about the language: skip them.
+        var windows: [(start: Int, end: Int, scores: [Float])] = []
         let maxWin = 16_000 * 8
-        for (s, e) in ranges {
+        for (s, e) in AudioMath.speechRanges(pcm) {
             var t = s
             while t < e {
                 let u = min(e, t + maxWin)
-                let slice = Array(pcm[t..<u])
-                let detected = engine.detectLanguage(audio: slice, candidates: stream.languages)
-                let lang = detected?.0 ?? stream.languages.first ?? "en"
-                let conf = detected?.1 ?? 0
-                labeled.append(LangChunk(start: t, end: u, language: lang, confidence: conf))
+                if let scores = engine.languageScores(audio: Array(pcm[t..<u]), candidates: stream.languages) {
+                    windows.append((t, u, scores))
+                }
                 t = u
             }
         }
-        var merged: [LangChunk] = []
-        for chunk in labeled {
-            if var last = merged.last, last.language == chunk.language, chunk.start - last.end < 16_000 {
-                last.end = chunk.end
-                last.confidence = min(last.confidence, chunk.confidence)
-                merged[merged.count - 1] = last
+        guard !windows.isEmpty else { return [] }
+
+        let path = Self.smoothLanguages(windows.map { (Float($0.end - $0.start) / 16000, $0.scores) })
+        var chunks: [LangChunk] = []
+        for (w, k) in zip(windows, path) {
+            let share = w.scores[k] / max(w.scores.reduce(0, +), 1e-6)
+            let item = (start: w.start, end: w.end, confidence: share)
+            // Long stretches without speech are cut out: decoding across them drops nearby words.
+            let gap = chunks.last.map { w.start - $0.end } ?? w.start
+            if let last = chunks.indices.last, chunks[last].language == stream.languages[k], gap <= Self.maxGap {
+                chunks[last].windows.append(item)
+                chunks[last].end = w.end
             } else {
-                var c = chunk
-                if let last = merged.last {
-                    c.start = last.end
-                } else {
-                    c.start = 0
-                }
-                merged.append(c)
+                chunks.append(LangChunk(start: gap <= Self.maxGap ? w.start - gap : w.start - Self.edge, end: w.end, language: stream.languages[k], windows: [item]))
             }
         }
-        if var last = merged.last {
-            last.end = pcm.count
-            merged[merged.count - 1] = last
+        for i in chunks.indices {
+            let limit = i + 1 < chunks.count ? chunks[i + 1].start : pcm.count
+            chunks[i].end = min(limit, chunks[i].end + Self.edge)
         }
-        return merged
+        return chunks
     }
 
-    private func linesFrom(
+    private static let maxGap = 16_000 * 4
+    private static let edge = 8_000
+
+    /// Most likely language sequence (Viterbi). Switching costs evidence, so one unsure window
+    /// cannot flip the language, while a clear change of speaker language still does.
+    static func smoothLanguages(_ windows: [(seconds: Float, scores: [Float])], switchCost: Float = 1.5) -> [Int] {
+        guard let n = windows.first?.scores.count else { return [] }
+        var best = [Float](repeating: 0, count: n)
+        var back: [[Int]] = []
+        for w in windows {
+            let weight = min(1, w.seconds / 3)
+            let top = best.indices.max { best[$0] < best[$1] }!
+            var from = [Int](repeating: 0, count: n)
+            var next = best
+            for k in 0..<n {
+                let jump = best[top] - switchCost
+                from[k] = best[k] >= jump ? k : top
+                next[k] = max(best[k], jump) + weight * log(w.scores[k] + 0.02)
+            }
+            best = next
+            back.append(from)
+        }
+        var k = best.indices.max { best[$0] < best[$1] }!
+        var path = [Int](repeating: 0, count: windows.count)
+        for i in windows.indices.reversed() {
+            path[i] = k
+            k = back[i][k]
+        }
+        return path
+    }
+
+    static func linesFrom(
         words: [ASRWord],
         offset: Float,
         language: String,
-        confidence: Float,
+        confidence: (Float) -> Float,
         speaker: String,
         source: String,
         pause: Float = 0.8,
@@ -207,7 +240,7 @@ public final class MeetingTranscriber: @unchecked Sendable {
                     end: bucket.last!.end + offset,
                     text: text,
                     language: language,
-                    languageConfidence: confidence,
+                    languageConfidence: confidence(bucket.first!.start + offset),
                     speaker: speaker,
                     source: source
                 ))
@@ -234,12 +267,12 @@ public final class MeetingTranscriber: @unchecked Sendable {
         if options.mode == .inPerson {
             let turns = try diarizer.diarize(
                 audio: mic,
+                ranges: Self.ranges(of: out, source: "mic"),
                 expectedSpeakers: options.expectedSpeakers,
                 labelPrefix: "Speaker",
                 matchMe: true
             )
             out = assign(lines: out, turns: turns, source: "mic", fallback: "Speaker 1")
-            out = splitBySpeaker(out, source: "mic")
         } else {
             out = out.map { line in
                 var l = line
@@ -250,6 +283,7 @@ public final class MeetingTranscriber: @unchecked Sendable {
                 let remoteCount = options.expectedSpeakers.map { max(1, $0 - 1) }
                 let turns = try diarizer.diarize(
                     audio: system,
+                    ranges: Self.ranges(of: out, source: "system"),
                     expectedSpeakers: remoteCount,
                     labelPrefix: "Speaker",
                     matchMe: false
@@ -264,19 +298,24 @@ public final class MeetingTranscriber: @unchecked Sendable {
         lines.map { line in
             guard line.source == source else { return line }
             var copy = line
-            var best: (String, Float) = (fallback, 0)
+            // Most overlap wins. A line too short to have its own voice sample takes the nearest turn.
+            var best = fallback
+            var score = -Float.greatestFiniteMagnitude
             for t in turns {
-                let overlap = max(0, min(line.end, t.end) - max(line.start, t.start))
-                if overlap > best.1 { best = (t.speaker, overlap) }
+                let overlap = min(line.end, t.end) - max(line.start, t.start)
+                if overlap > score {
+                    score = overlap
+                    best = t.speaker
+                }
             }
-            copy.speaker = best.1 > 0 ? best.0 : fallback
+            copy.speaker = best
             return copy
         }
     }
 
-    private func splitBySpeaker(_ lines: [TranscriptLine], source: String) -> [TranscriptLine] {
-        // Lines are already short; this keeps a speaker change from being hidden inside one caption.
-        lines
+    /// Only audio that produced words is worth comparing voices on; music and noise are not.
+    private static func ranges(of lines: [TranscriptLine], source: String) -> [(Int, Int)] {
+        lines.filter { $0.source == source }.map { (Int($0.start * 16000), Int($0.end * 16000)) }
     }
 
     private func mergeAdjacent(_ lines: [TranscriptLine]) -> [TranscriptLine] {
@@ -286,7 +325,9 @@ public final class MeetingTranscriber: @unchecked Sendable {
                last.speaker == line.speaker,
                last.language == line.language,
                last.source == line.source,
-               line.start - last.end < 0.45 {
+               line.start - last.end < 0.45,
+               line.end - last.start < 20 {
+                last.languageConfidence = min(last.languageConfidence, line.languageConfidence)
                 last.end = line.end
                 last.text = (last.text + " " + line.text).trimmingCharacters(in: .whitespaces)
                 out[out.count - 1] = last
@@ -298,81 +339,96 @@ public final class MeetingTranscriber: @unchecked Sendable {
     }
 }
 
-/// Live, per-track streaming recognizer with periodic language checks.
+/// Live, per-track streaming recognizer with periodic language checks. Not thread-safe:
+/// use each instance from one queue.
 public final class LiveTrackTranscriber: @unchecked Sendable {
     private let engine: TinyASREngine
+    private let source: String
+    private let speaker: String
     private var session: LiveSession?
     private var language: String
     private let candidates: [String]
     private let autoDetect: Bool
-    private var pcm: [Float] = []
-    public private(set) var committed: [ASRWord] = []
-    public private(set) var partial: [ASRWord] = []
-    public private(set) var lastConfidence: Float = 0
+    /// Last few seconds only, for language checks and replay.
+    private var recent: [Float] = []
+    private var total = 0
+    /// Where the current session began in the track.
+    private var sessionStart: Float = 0
+    /// Lines from earlier sessions (before a language switch).
+    private var archived: [TranscriptLine] = []
+    private var committed: [ASRWord] = []
+    private var partial: [ASRWord] = []
+    private var confidence: Float = 1
     private var samplesSinceLID = 0
+    private var pendingSwitch: String?
+    private static let window = 16_000 * 6
 
-    public init(engine: TinyASREngine, language: String, candidates: [String], autoDetect: Bool) throws {
+    public init(engine: TinyASREngine, language: String, candidates: [String], autoDetect: Bool, speaker: String, source: String) throws {
         self.engine = engine
         self.language = language
         self.candidates = candidates
-        self.autoDetect = autoDetect
+        self.autoDetect = autoDetect && candidates.count > 1
+        self.speaker = speaker
+        self.source = source
         self.session = try engine.makeSession(language: language)
     }
 
-    public var currentLanguage: String { language }
-
     public func push(_ chunk: [Float]) throws {
-        pcm.append(contentsOf: chunk)
+        recent.append(contentsOf: chunk)
+        if recent.count > Self.window * 2 { recent.removeFirst(recent.count - Self.window) }
+        total += chunk.count
         samplesSinceLID += chunk.count
+        if let session { apply(session.push(chunk)) }
         if autoDetect && samplesSinceLID >= 16_000 * 2 {
             samplesSinceLID = 0
             try maybeSwitchLanguage()
         }
-        guard let session else { return }
-        apply(session.push(chunk))
     }
 
     public func finish() {
-        if let session {
-            apply(session.finish())
-        }
+        if let session { apply(session.finish()) }
         partial = []
     }
 
-    public func snapshotLines(speaker: String, source: String) -> [TranscriptLine] {
-        let words = committed + partial
-        if words.isEmpty { return [] }
-        let text = JSONBits.join(words)
-        return [TranscriptLine(
-            start: words.first?.start ?? 0,
-            end: words.last?.end ?? 0,
-            text: text,
-            language: language,
-            languageConfidence: lastConfidence,
-            speaker: speaker,
-            source: source
-        )]
+    public func lines() -> [TranscriptLine] {
+        archived + sessionLines(committed + partial)
+    }
+
+    private func sessionLines(_ words: [ASRWord]) -> [TranscriptLine] {
+        MeetingTranscriber.linesFrom(words: words, offset: sessionStart, language: language, confidence: { _ in self.confidence }, speaker: speaker, source: source)
     }
 
     private func maybeSwitchLanguage() throws {
-        let window = min(pcm.count, 16_000 * 6)
-        guard window > 16_000 else { return }
-        let slice = Array(pcm[(pcm.count - window)...])
-        guard let (lang, p) = engine.detectLanguage(audio: slice, candidates: candidates) else { return }
-        lastConfidence = p
-        if lang != language && p >= 0.55 {
-            if let session { apply(session.finish()) }
-            language = lang
-            session = try engine.makeSession(language: lang)
-            // Replay the recent window so the new language session has context.
-            apply(session!.push(slice))
+        let slice = Array(recent.suffix(Self.window))
+        guard slice.count > 16_000 * 2, let scores = engine.languageScores(audio: slice, candidates: candidates),
+              let best = scores.indices.max(by: { scores[$0] < scores[$1] }) else { return }
+        let found = candidates[best]
+        guard found != language, scores[best] >= 0.55 else {
+            pendingSwitch = nil
+            return
         }
+        // Two checks in a row must agree before the live text changes language.
+        guard pendingSwitch == found else {
+            pendingSwitch = found
+            return
+        }
+        pendingSwitch = nil
+        let next = try engine.makeSession(language: found)
+        if let session { apply(session.finish()) }
+        // The new session hears the recent audio again, so drop the old words for that stretch.
+        let replayStart = Float(total - slice.count) / 16000
+        archived += sessionLines(committed.filter { $0.end + sessionStart <= replayStart })
+        committed = []
+        partial = []
+        language = found
+        confidence = scores[best]
+        sessionStart = replayStart
+        session = next
+        apply(next.push(slice))
     }
 
     private func apply(_ events: LiveEvents) {
-        if let replaced = events.replaced {
-            committed = replaced
-        }
+        if let replaced = events.replaced { committed = replaced }
         committed.append(contentsOf: events.committed)
         partial = events.partial
     }

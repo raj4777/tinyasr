@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 public enum WAV {
@@ -117,6 +118,7 @@ public enum WAV {
     public static func resample(_ input: [Float], from: Int, to: Int) -> [Float] {
         if from == to || input.isEmpty { return input }
         let ratio = Double(from) / Double(to)
+        let input = from > to ? lowPass(input, cutoff: 0.45 * Double(to) / Double(from)) : input
         let n = Int((Double(input.count) / ratio).rounded(.down))
         var out = [Float](repeating: 0, count: max(0, n))
         for i in 0..<n {
@@ -126,6 +128,21 @@ public enum WAV {
             let t = Float(src - Double(i0))
             out[i] = input[i0] * (1 - t) + input[i1] * t
         }
+        return out
+    }
+
+    /// Windowed-sinc low-pass before downsampling; `cutoff` is a fraction of the sample rate.
+    private static func lowPass(_ x: [Float], cutoff: Double) -> [Float] {
+        let half = Int((4 / cutoff).rounded(.up))
+        var taps = (-half...half).map { i -> Double in
+            let sinc = i == 0 ? 2 * cutoff : sin(2 * .pi * cutoff * Double(i)) / (.pi * Double(i))
+            return sinc * (0.54 + 0.46 * cos(.pi * Double(i) / Double(half)))
+        }
+        let sum = taps.reduce(0, +)
+        taps = taps.map { $0 / sum }
+        let padded = [Float](repeating: 0, count: half) + x + [Float](repeating: 0, count: half)
+        var out = [Float](repeating: 0, count: x.count)
+        vDSP_conv(padded, 1, taps.map(Float.init), 1, &out, 1, vDSP_Length(x.count), vDSP_Length(taps.count))
         return out
     }
 

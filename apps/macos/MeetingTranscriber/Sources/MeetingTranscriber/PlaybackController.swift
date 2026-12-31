@@ -12,16 +12,21 @@ final class PlaybackController: ObservableObject {
     private var timer: Timer?
     var onTick: ((Float) -> Void)?
 
-    func load(url: URL) {
+    var hasAudio: Bool { player != nil }
+
+    /// Loads the first file that really contains audio.
+    func load(_ urls: [URL]) {
         stop()
-        player = try? AVAudioPlayer(contentsOf: url)
+        player = urls.lazy.compactMap { try? AVAudioPlayer(contentsOf: $0) }.first { $0.duration > 0 }
         player?.prepareToPlay()
         duration = Float(player?.duration ?? 0)
         currentTime = 0
+        followSegmentID = nil
     }
 
     func play() {
-        player?.play()
+        guard let player else { return }
+        player.play()
         isPlaying = true
         startTimer()
     }

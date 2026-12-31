@@ -56,7 +56,7 @@ public final class ModelStore: @unchecked Sendable {
         let plain = repo.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: gz.path) {
             let data = try Gzip.decompressFile(at: gz)
-            try data.write(to: dest)
+            try data.write(to: dest, options: .atomic)
             return true
         }
         if FileManager.default.fileExists(atPath: plain.path) {

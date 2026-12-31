@@ -16,7 +16,7 @@ Record a meeting on the Mac, keep the audio, and produce a timestamped transcrip
 
 - **Online meeting** (`RecordingMode.online`): microphone plus system audio. Mic lines are labeled `Me`. System-audio lines are diarized as `Speaker 1`, `Speaker 2`, …
 - **In-person / single mic** (`RecordingMode.inPerson`): microphone only. Diarization runs on the whole mic track, including the user. An enrolled “Me” voice can relabel the matching cluster.
-- The app suggests switching to in-person if online mode hears mic speech but almost no system audio.
+- If online mode hears the mic but no system audio, the app suggests in-person mode.
 
 ### System audio
 
@@ -24,8 +24,9 @@ Record a meeting on the Mac, keep the audio, and produce a timestamped transcrip
 - Default tap: mono global tap excluding this app’s process.
 - Optional: tap only selected app bundle IDs.
 - **Never request Screen Recording.** There is no ScreenCaptureKit usage and no `NSScreenCaptureUsageDescription`.
-- Permission string: `NSAudioCaptureUsageDescription`. If the tap delivers near-silence for several seconds while the mic has speech, the UI points the user to System Settings → Privacy & Security → Screen & System Audio Recording → **System Audio Recording Only**.
-- The tap is process-based, so it follows audio that Zoom/Teams/Meet plays, not one hardware output. On default-output or device-list changes, the app rebuilds the aggregate device and keeps recording. This rebuild path has **not** been tested with real headphones/AirPods unplug events.
+- Permission string: `NSAudioCaptureUsageDescription`. If no system audio was ever heard after 15 s, a banner points to System Settings → Privacy & Security → Screen & System Audio Recording → **System Audio Recording Only**. If chunks stop arriving for 3 s, a watchdog (`AppModel.checkCapture`) warns and restarts the tap.
+- The tap is process-based, so it follows audio that Zoom/Teams/Meet plays, not one hardware output. The aggregate is rebuilt only when the **default output device** changes. Do **not** listen to `kAudioHardwarePropertyDevices`: creating our own aggregate changes that list, which rebuilt the tap ~40 times a second and lost all system audio. Not yet tested with real headphones/AirPods.
+- `SystemAudioCapture.start()` can take seconds the first time; call it off the main thread.
 
 ### Microphone sharing rules
 
@@ -38,24 +39,26 @@ These are intentional. Do not undo them.
 - The user may pick which input device **this app** records via `kAudioOutputUnitProperty_CurrentDevice`. Empty selection means follow the system default without changing that default.
 - **Mic on/off** toggle in the main window, menu-bar menu, and Shift-Cmd-M. Last choice is stored in `UserDefaults` key `micEnabled`.
 - Turning the mic off calls `MicCapture.stop()`, which removes the tap and stops the engine, so this app should drop its own mic use. It must not mute Teams/Zoom or the user’s call.
-- While the app mic is off in online mode, system audio keeps recording and the mic timeline is padded with silence. After transcription, each gap is inserted as a line `[Microphone off]`.
+- Never touch `engine.inputNode` unless the mic was started: reading it opens the microphone and can block on the permission prompt.
+- Every chunk carries its host time. Each track is padded with silence to that time (`AppModel.pad`), so a late start, a muted mic or a tap restart cannot shift the tracks. Each mic-off gap is inserted as a line `[Microphone off]`.
 - In-person mode refuses to start if the mic toggle is off.
 - Starting with the mic already off skips the microphone permission prompt.
 
 ### Transcription
 
-- Live: one `LiveTrackTranscriber` per active stream. TinyASR streaming session, one language at a time. About every 2 seconds of audio, tinylid may switch the live session if the new language probability is ≥ 0.55. Recent audio is replayed into the new session.
+- Live: one `LiveTrackTranscriber` per active stream, run on `LiveRecognizer`’s own queue. About every 2 seconds tinylid checks the language; two checks in a row at ≥ 0.55 switch the session. Recent audio is replayed and the replaced words are dropped.
 - After Stop: cleanup pass with `tinyasr_file_*` (full-context, beam 4).
-- Language ID is **per segment**, not one language for the whole file. Default expected languages: English, Hindi, Russian (`ModelCatalog.defaultExpected`).
+- Language ID scores 8 s windows against all candidates (`TinyASREngine.languageScores`), skips windows without speech, then picks the most likely sequence with a switching cost (`MeetingTranscriber.smoothLanguages`). Pauses over 4 s split the audio. `languageConfidence` is the chosen language’s share among the candidates. Do not score candidates one at a time with `tinylid_detect`: it folds close languages (Hindi/Marathi) together. Default languages: English, Hindi, Russian.
 - Online mode stores separate language choices for mic and system audio (`micLanguages`, `systemLanguages`).
-- Auto-detect can be turned off. If auto-detect is off and exactly one language is selected, the whole track is transcribed in that language.
+- With one language selected, the whole track is transcribed in that language and detection is skipped.
 - The in-app language picker lists the languages in `ModelCatalog.languages` (a subset of TinyASR’s full set). Adding a language means adding a catalog row and making sure its `.tzf` model can be downloaded.
 - Russian and English share `en-ru-uk.tzf`. Hindi uses `hi-mr-ur.tzf`.
 
 ### Speakers
 
 - Online: mic is `Me` after echo suppression. System audio is clustered.
-- In-person: the mic track is clustered. If a saved profile matches with cosine > 0.40, the cluster can be labeled `Me` or the profile name.
+- Clustering (`SpeakerClustering`) is average-linkage on 2 s embeddings, taken only where words were recognized, so music is not a speaker. Same-voice threshold 0.35; scraps of a second or two join the nearest voice.
+- In-person: the mic track is clustered. If a saved profile matches a whole cluster with cosine > 0.40, the cluster is labeled `Me` or the profile name.
 - Enrollment currently saves only a `Me` profile from a 6-second mic recording, in `~/Library/Application Support/MeetingTranscriber/voices.json`.
 - Expected speaker count is optional. Online mode uses `max(1, expected - 1)` for remote speakers.
 - Speaker rename writes `speakerNames` and applies to display and exports.
@@ -63,9 +66,9 @@ These are intentional. Do not undo them.
 
 ### Echo / bleed
 
-- `EchoGate` compares each online mic line with the system-audio track (energy + max correlation over a short lag). Matching mic lines are dropped so remote speech is not also labeled `Me`.
+- `EchoGate` drops a mic line when its 10 ms loudness contour matches the system track (lag −0.2…0.5 s), or matches loosely and shares most of its words with the remote lines at that time.
 - This is a correlation filter, not a full acoustic echo canceller. Headphones give cleaner separation.
-- Verified on CLI samples: when the mic WAV was a copy of the system WAV, the `Me` line disappeared and the remote line remained. Real speakerphone bleed has not been tested.
+- Checked on one real speaker recording: 8 of 9 mic lines had been echo and were dropped; genuine local speech in the online sample was kept.
 
 ### Correction editor
 
@@ -74,13 +77,13 @@ Implemented in `AppModel` + `ContentView`:
 - Playback bar, seek, play/pause, replay last 5 seconds, next/previous segment.
 - Follow-along highlight of the segment under the playhead.
 - Inline text edit, speaker dropdown, global rename, language label, re-transcribe one segment.
-- Split at a stored selection offset, merge with next, nudge timestamps.
+- Split at the cursor, merge with next, nudge timestamps (line “…” menu).
 - Find & replace with case and whole-word options.
 - Undo/redo snapshots (Cmd-Z / Shift-Cmd-Z).
 - Correction list in Application Support `corrections.json`. After a one-word edit, the UI offers to remember `old → new`. Saved rules are applied after transcription.
 - Segments with language confidence in `(0, 0.55)`, confidence `0`, or trailing `...` / `…` are marked **Check**. TinyASR does not expose word-level ASR scores.
 
-**Incomplete UI wiring:** `AppModel.selectedTextRange` is never assigned from the text editor. Highlight buttons and Split therefore no-op until selection tracking is added. Highlight data model, sidebar, persistence, and export formatting already exist.
+`TranscriptTextView` (NSTextView) reports the selection to `selectedTextRange` and draws highlights. Offsets are Swift character counts, not UTF-16.
 
 ### Highlights
 
@@ -88,14 +91,14 @@ Implemented in `AppModel` + `ContentView`:
 - Stored on `MeetingRecord.highlights` with line id and character offsets.
 - Sidebar lists highlights and jumps to the segment / starts playback.
 - Exports: Markdown bolds the span and adds a Highlights section; RTF and DOCX mark the span; plain text brackets it and adds a Highlights section.
-- Editing a line drops highlights whose end offset is past the new text length.
+- Highlights move with edits before or after them and are dropped when the marked words change, or when the line is split.
 
 ### Save, export, import
 
 - File menu: Save (Cmd-S) writes the meeting folder; Save As / Export (Shift-Cmd-S) uses `NSSavePanel` for `.txt`, `.md`, `.srt`, `.rtf`, `.docx`, `.json`. Last save folder is remembered.
 - Open uses `NSOpenPanel` for a `meeting.json` or a meeting folder.
 - Import audio/video via File → Import, Cmd-I, or drag-and-drop. Import is transcribed as in-person / single track.
-- Dirty state sets `NSWindow.isDocumentEdited`. Close and quit prompt to save.
+- Unsaved edits are saved when another meeting is opened; quitting prompts. Quitting during a recording offers Stop and Quit.
 - Optional auto-save Markdown folder in Settings.
 - Audio export copies the meeting’s audio files to a chosen folder. Reveal in Finder opens the meeting folder.
 
@@ -107,9 +110,9 @@ During recording, `IncrementalWAVWriter` appends 16-bit 16 kHz WAV and periodica
 - `system.partial.wav` in online mode
 - `recording.inprogress` marker
 
-On successful stop, the app writes `mic.wav`, optional `system.wav`, and `mixed.wav`. If Settings has AAC enabled (default), it also writes `.m4a` copies. Partial files and the marker are then removed.
+On stop, the app writes `mic.wav`, optional `system.wav`, `mixed.wav`, optional `.m4a` copies (32 kbps; 64 kbps is invalid for 16 kHz mono AAC) and `meeting.json` **before** transcribing, so a failed pass never costs the recording. Partial files and the marker are then removed.
 
-On launch, folders that still contain `recording.inprogress` are recovered into WAV files and a meeting with an **empty** transcript. The user must Re-transcribe. Recovery does not currently re-run ASR automatically.
+On launch, folders that still contain `recording.inprogress` are recovered into WAV files and transcribed automatically once models are ready.
 
 Settings:
 
@@ -181,7 +184,7 @@ CLI path: `mt-transcribe` calls the same `MeetingCore` transcription pipeline. I
 - `JSONBits.swift` — parse TinyASR JSON words/events
 - `Transcriber.swift` — `TranscribeOptions`, live and cleanup transcription, speaker assignment
 - `EchoGate.swift` — online mic/system de-duplication
-- `Fbank.swift`, `Diarizer.swift` — speaker embeddings, clustering, voice profiles
+- `Fbank.swift`, `Diarizer.swift`, `SpeakerClustering.swift` — speaker embeddings, clustering, voice profiles
 - `Transcript.swift` — lines, highlights, meeting record, text exports, split/merge/find-replace
 - `Vocabulary.swift` — correction rules
 - `MeetingStore.swift` — folder list/save/recovery/audio purge
@@ -190,11 +193,13 @@ CLI path: `mt-transcribe` calls the same `MeetingCore` transcription pipeline. I
 `Sources/MeetingTranscriber/`
 
 - `MeetingTranscriberApp.swift` — scenes, File/Meeting menus, app delegate close prompt
-- `AppModel.swift` — recording session, editor state, save/import/recovery
+- `AppModel.swift` — recording session, watchdog, transcription, recovery, saving
+- `AppModel+Editor.swift` — export, transcript editing, undo
+- `TranscriptTextView.swift` — selectable, self-sizing transcript editor
 - `AudioCapture.swift` — mic engine and system tap
 - `AudioImport.swift` — AVFoundation decode and M4A write
 - `PlaybackController.swift` — `AVAudioPlayer`
-- `ContentView.swift` — main UI, settings, find/replace, menu bar
+- `ContentView.swift` — setup, recording and editor screens, inspector, settings, menu bar
 
 `Sources/mt-transcribe/main.swift` — CLI
 
@@ -316,7 +321,7 @@ open dist/MeetingTranscriber.app
 1. `cargo build --release --features c-api` at the repo root
 2. `swift build -c release` in the app folder
 3. Assembles `dist/MeetingTranscriber.app`
-4. Copies `libonnxruntime.1.dylib` into the app and `dist/Frameworks`, rewrites install names, ad-hoc signs
+4. Copies ONNX Runtime and every Homebrew library it needs into the app and `dist/Frameworks`, rewrites install names, ad-hoc signs
 5. Writes `dist/MeetingTranscriber.zip`
 
 CLI example:
@@ -368,8 +373,8 @@ Already checked on the cloud Mac build:
 - A real Teams / Zoom / Meet call, including whether start/stop ducks or interrupts the call
 - Speakerphone echo in a real room
 - Mic toggle while a call is using the mic
-- Crash recovery of an interrupted GUI recording
-- The correction editor, highlights, save panels, and import UI
+- Crash recovery after a real crash (recovery was run on a prepared folder)
+- Save panels, drag and drop, and clicking through the UI by hand (editor, highlight, undo, import and recovery logic were run in a harness)
 
 When testing on the user’s Mac, confirm those items explicitly. Do not claim them as verified until they have been run.
 
@@ -381,8 +386,8 @@ When testing on the user’s Mac, confirm those items explicitly. Do not claim t
 - Diarization does not separate overlapping speech. Similar voices, short turns, and far-field mics reduce accuracy.
 - Echo suppression can drop a mic line that happens to correlate with system audio.
 - `ModelCatalog` does not yet list every TinyASR language pack in `models/`.
-- Highlight and split buttons need text-selection wiring; see above.
-- Recovery restores audio but not a transcript.
+- Singing over music counts as speech for the voice detector but usually gives no text.
+- ONNX Runtime from Homebrew is built for the build machine’s macOS, so the app may not start on older versions.
 - `verify.sh` / CLI `--enroll-me` writes `voices.json` in Application Support, so a later in-person run on the same machine may label a matching voice `Me`.
 - ONNX Runtime from current Homebrew may be built for a newer macOS than the 14.2 deployment target. The linker warns; the local Apple Silicon build still ran.
 - Do not commit `target/`, `.build/`, or `dist/`.
@@ -403,16 +408,13 @@ When testing on the user’s Mac, confirm those items explicitly. Do not claim t
 
 ## Suggested next steps
 
-1. Wire transcript text selection into `selectedTextRange` so highlight and split work.
-2. Finish named colleague voice profiles: enroll, list, rename, delete. The matcher already accepts non-Me profiles, but the UI only enrolls `Me`.
-3. Auto re-transcribe recovered recordings, or make the recovery prompt start that pass.
-4. Add CLI flags for separate mic and system language lists.
-5. Expand `ModelCatalog` to every pack in `models/`.
-6. Replace the correlation echo gate with a proper AEC if speakerphone meetings matter.
-7. UI polish: real highlight rendering in the editor, selection-aware split, settings for the correction list.
-8. Developer ID signing and notarization.
-9. CI that builds the library, builds the app, and runs `verify.sh` on a macOS runner.
-10. Hardware test plan: device switching, Teams/Zoom coexistence, mic toggle, speakerphone bleed.
+1. Finish named colleague voice profiles: enroll, list, rename, delete. The matcher already accepts non-Me profiles, but the UI only enrolls `Me`.
+2. Add CLI flags for separate mic and system language lists.
+3. Expand `ModelCatalog` to every pack in `models/`.
+4. Replace the correlation echo gate with a proper AEC if speakerphone meetings matter.
+5. Developer ID signing and notarization.
+6. CI that builds the library, builds the app, and runs `verify.sh` on a macOS runner.
+7. Hardware test plan: device switching, Teams/Zoom coexistence, mic toggle, speakerphone bleed.
 
 ## First launch on the user’s Mac
 

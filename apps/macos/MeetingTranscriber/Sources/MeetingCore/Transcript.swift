@@ -302,6 +302,10 @@ public enum TranscriptExport {
             .replacingOccurrences(of: "{", with: "\\{")
             .replacingOccurrences(of: "}", with: "\\}")
             .replacingOccurrences(of: "\n", with: "\\par ")
+            .utf16.map { unit in
+                // RTF is 7-bit: Hindi, Russian, dashes and so on need \\uN escapes.
+                unit < 128 ? String(UnicodeScalar(UInt8(unit))) : "\\u\(Int16(bitPattern: unit))?"
+            }.joined()
     }
 }
 
@@ -356,21 +360,24 @@ public enum TranscriptEdit {
     private static func replaceAll(in text: String, find: String, replace: String, caseSensitive: Bool, wholeWord: Bool) -> (String, Int) {
         let options: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
         if !wholeWord {
+            // Walk forward through the original so a replacement containing `find` is not matched again.
             var count = 0
-            var result = text
-            while let range = result.range(of: find, options: options) {
-                result.replaceSubrange(range, with: replace)
+            var result = ""
+            var from = text.startIndex
+            while let range = text.range(of: find, options: options, range: from..<text.endIndex) {
+                result += text[from..<range.lowerBound] + replace
+                from = range.upperBound
                 count += 1
-                if count > 10_000 { break }
             }
-            return (result, count)
+            return (result + text[from...], count)
         }
-        let pattern = "\\b\(NSRegularExpression.escapedPattern(for: find))\\b"
+        // Not \\b: it treats Hindi vowel signs as word breaks and fails next to punctuation.
+        let pattern = "(?<![\\p{L}\\p{M}\\p{N}_])\(NSRegularExpression.escapedPattern(for: find))(?![\\p{L}\\p{M}\\p{N}_])"
         let regexOptions: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
         guard let regex = try? NSRegularExpression(pattern: pattern, options: regexOptions) else { return (text, 0) }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        let replaced = regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: replace)
+        let replaced = regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: NSRegularExpression.escapedTemplate(for: replace))
         return (replaced, matches.count)
     }
 }

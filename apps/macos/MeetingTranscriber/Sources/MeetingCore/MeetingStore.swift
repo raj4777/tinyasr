@@ -58,10 +58,25 @@ public enum MeetingStore {
     public static func makeFolder(date: Date = Date()) throws -> URL {
         try AppPaths.ensureDirectories()
         let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let dir = AppPaths.documentsRoot.appendingPathComponent(fmt.string(from: date), isDirectory: true)
+        let name = fmt.string(from: date)
+        var dir = AppPaths.documentsRoot.appendingPathComponent(name, isDirectory: true)
+        var n = 2
+        while FileManager.default.fileExists(atPath: dir.path) {
+            dir = AppPaths.documentsRoot.appendingPathComponent("\(name)-\(n)", isDirectory: true)
+            n += 1
+        }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    /// Start time encoded in a meeting folder name.
+    public static func date(fromFolder url: URL) -> Date? {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        return fmt.date(from: String(url.lastPathComponent.prefix(19)))
     }
 
     public static let encoder: JSONEncoder = {

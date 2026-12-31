@@ -54,7 +54,7 @@ The app copies models from this repo’s `models/` folder when it can see them; 
 
 ## Echo and bleed
 
-On speakers, the mic also hears remote participants, which can duplicate their words as **Me**. In online mode the app compares mic segments with the system-audio track (energy + correlation) and drops mic lines that match the remote audio. Headphones give the cleanest Me vs Others separation.
+On speakers, the mic also hears remote participants, which can duplicate their words as **Me**. In online mode the app compares loudness and words with the system-audio track and drops mic lines that repeat the remote side. Headphones give the cleanest separation.
 
 ## Correction workflow
 
@@ -109,4 +109,4 @@ CLI checks used macOS `say` samples, 16 kHz mono:
 - First model download needs network; later runs are fully offline.
 - TinyASR live sessions take one language at a time; the live view may lag a language switch until the cleanup pass.
 - This build is ad-hoc signed, not notarized.
-- Echo gating is a correlation filter, not a full acoustic echo canceller.
+- Echo removal drops whole lines; it is not a full acoustic echo canceller.

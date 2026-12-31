@@ -3,6 +3,15 @@ import Foundation
 import MeetingCore
 
 enum AudioImport {
+    /// First of these files that exists and holds audio.
+    static func loadFirst(_ dir: URL, names: [String]) throws -> [Float] {
+        for name in names {
+            let url = dir.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path), let pcm = try? loadMono16k(url), !pcm.isEmpty { return pcm }
+        }
+        throw CaptureError.missingAudio
+    }
+
     static func loadMono16k(_ url: URL) throws -> [Float] {
         if url.pathExtension.lowercased() == "wav" {
             if let pcm = try? WAV.readMono16k(url) { return pcm }
@@ -40,6 +49,17 @@ enum AudioImport {
     }
 
     static func writeM4A(samples: [Float], to url: URL) throws {
+        guard !samples.isEmpty else { throw CaptureError.format }
+        do {
+            try encodeM4A(samples: samples, to: url)
+        } catch {
+            // Never leave a header-only file behind: playback would pick it and stay silent.
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    private static func encodeM4A(samples: [Float], to url: URL) throws {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
@@ -47,7 +67,8 @@ enum AudioImport {
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 16_000,
             AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 64_000,
+            // 64 kbps is not a legal AAC-LC rate for 16 kHz mono; the encoder refuses it.
+            AVEncoderBitRateKey: 32_000,
         ]
         let file = try AVAudioFile(forWriting: url, settings: settings)
         guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
