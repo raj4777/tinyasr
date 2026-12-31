@@ -1,3 +1,6 @@
 target/
 examples/
 Cargo.lock
+apps/macos/MeetingTranscriber/.build/
+apps/macos/MeetingTranscriber/dist/
+apps/macos/MeetingTranscriber/.swiftpm/
